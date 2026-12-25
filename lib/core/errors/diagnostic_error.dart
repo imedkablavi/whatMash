@@ -448,8 +448,19 @@ class PackageInstallerStatusMapper {
   static const int statusFailureIncompatible = 7;
   static const int statusFailureTimeout = 8;
 
+  /// First Android API level defining `PackageInstaller.STATUS_FAILURE_TIMEOUT` (8).
+  static const int apiLevelTimeoutIntroduced = 34;
+
   /// Canonical Android status constant name for [statusCode].
-  static String statusNameFor(int? statusCode) {
+  ///
+  /// On Android API levels below 34, numeric status `8` is NOT defined as
+  /// `STATUS_FAILURE_TIMEOUT` and must be reported as `STATUS_UNKNOWN_8`.
+  static String statusNameFor(int? statusCode, {int? androidSdkInt}) {
+    if (statusCode == statusFailureTimeout &&
+        androidSdkInt != null &&
+        androidSdkInt < apiLevelTimeoutIntroduced) {
+      return 'STATUS_UNKNOWN_$statusCode';
+    }
     return switch (statusCode) {
       statusPendingUserAction => 'STATUS_PENDING_USER_ACTION',
       statusSuccess => 'STATUS_SUCCESS',
@@ -469,13 +480,16 @@ class PackageInstallerStatusMapper {
   /// sanitized [AppDiagnosticError].
   static AppDiagnosticError fromNativeStatus(
     int? statusCode, {
+    int? androidSdkInt,
     String? nativeMessage,
     String phase = 'install',
     int? sessionId,
     String? attemptId,
     Map<String, String> extraContext = const {},
   }) {
-    final statusName = statusNameFor(statusCode);
+    final isTimeoutSupported =
+        androidSdkInt == null || androidSdkInt >= apiLevelTimeoutIntroduced;
+    final statusName = statusNameFor(statusCode, androidSdkInt: androidSdkInt);
     final sanitizedMessage = DiagnosticSanitizer.sanitizeNullable(
       nativeMessage,
     );
@@ -487,6 +501,9 @@ class PackageInstallerStatusMapper {
     if (attemptId != null && attemptId.trim().isNotEmpty) {
       context['attemptId'] = attemptId.trim();
     }
+    if (androidSdkInt != null) {
+      context['androidSdkInt'] = androidSdkInt.toString();
+    }
 
     final ({
       String stateCode,
@@ -495,94 +512,106 @@ class PackageInstallerStatusMapper {
       bool retryable,
       String defaultCause,
     })
-    mapping = switch (statusCode) {
-      statusPendingUserAction => (
-        stateCode: 'installPendingUserAction',
-        errorCode: WhatMashErrorCodes.updateInstallFailed,
-        severity: ErrorSeverity.warning,
-        retryable: true,
-        defaultCause:
-            'PackageInstaller requested user confirmation ($statusName).',
-      ),
-      statusSuccess => (
-        stateCode: 'installSucceeded',
-        errorCode: WhatMashErrorCodes.none,
-        severity: ErrorSeverity.info,
-        retryable: false,
-        defaultCause: 'PackageInstaller completed successfully ($statusName).',
-      ),
-      statusFailure => (
-        stateCode: 'installFailed',
-        errorCode: WhatMashErrorCodes.updateInstallFailed,
-        severity: ErrorSeverity.recoverable,
-        retryable: true,
-        defaultCause:
-            'PackageInstaller reported a generic failure ($statusName).',
-      ),
-      statusFailureBlocked => (
-        stateCode: 'installBlocked',
-        errorCode: WhatMashErrorCodes.updateInstallBlocked,
-        severity: ErrorSeverity.recoverable,
-        retryable: true,
-        defaultCause:
-            'PackageInstaller blocked the update installation ($statusName).',
-      ),
-      statusFailureAborted => (
-        stateCode: 'installCancelled',
-        errorCode: WhatMashErrorCodes.updateInstallUserCancelled,
-        severity: ErrorSeverity.warning,
-        retryable: true,
-        defaultCause:
-            'PackageInstaller session was aborted by the user or system ($statusName).',
-      ),
-      statusFailureInvalid => (
-        stateCode: 'installInvalid',
-        errorCode: WhatMashErrorCodes.updateApkInvalid,
-        severity: ErrorSeverity.critical,
-        retryable: true,
-        defaultCause: 'PackageInstaller rejected an invalid APK ($statusName).',
-      ),
-      statusFailureConflict => (
-        stateCode: 'installConflict',
-        errorCode: WhatMashErrorCodes.updateInstallConflict,
-        severity: ErrorSeverity.critical,
-        retryable: false,
-        defaultCause:
-            'PackageInstaller detected a package or signature conflict ($statusName).',
-      ),
-      statusFailureStorage => (
-        stateCode: 'installStorageFailure',
-        errorCode: WhatMashErrorCodes.updateInstallStorageFailure,
-        severity: ErrorSeverity.recoverable,
-        retryable: true,
-        defaultCause:
-            'PackageInstaller failed due to insufficient storage ($statusName).',
-      ),
-      statusFailureIncompatible => (
-        stateCode: 'installIncompatible',
-        errorCode: WhatMashErrorCodes.updateInstallIncompatible,
-        severity: ErrorSeverity.critical,
-        retryable: false,
-        defaultCause:
-            'PackageInstaller reported device or ABI incompatibility ($statusName).',
-      ),
-      statusFailureTimeout => (
-        stateCode: 'installTimeout',
-        errorCode: WhatMashErrorCodes.updateInstallTimeout,
-        severity: ErrorSeverity.recoverable,
-        retryable: true,
-        defaultCause: 'PackageInstaller session timed out ($statusName).',
-      ),
-      _ => (
-        stateCode: 'installFailed',
-        errorCode: WhatMashErrorCodes.updateInstallFailed,
-        severity: ErrorSeverity.recoverable,
-        retryable: true,
-        defaultCause:
-            'PackageInstaller returned an unrecognized status code '
-            '(${statusCode ?? 'null'} / $statusName).',
-      ),
-    };
+    mapping = (statusCode == statusFailureTimeout && !isTimeoutSupported)
+        ? (
+            stateCode: 'installFailed',
+            errorCode: WhatMashErrorCodes.updateInstallFailed,
+            severity: ErrorSeverity.recoverable,
+            retryable: true,
+            defaultCause:
+                'PackageInstaller returned an unrecognized status code '
+                '($statusCode / $statusName on API $androidSdkInt).',
+          )
+        : switch (statusCode) {
+            statusPendingUserAction => (
+              stateCode: 'installPendingUserAction',
+              errorCode: WhatMashErrorCodes.updateInstallFailed,
+              severity: ErrorSeverity.warning,
+              retryable: true,
+              defaultCause:
+                  'PackageInstaller requested user confirmation ($statusName).',
+            ),
+            statusSuccess => (
+              stateCode: 'installSucceeded',
+              errorCode: WhatMashErrorCodes.none,
+              severity: ErrorSeverity.info,
+              retryable: false,
+              defaultCause:
+                  'PackageInstaller completed successfully ($statusName).',
+            ),
+            statusFailure => (
+              stateCode: 'installFailed',
+              errorCode: WhatMashErrorCodes.updateInstallFailed,
+              severity: ErrorSeverity.recoverable,
+              retryable: true,
+              defaultCause:
+                  'PackageInstaller reported a generic failure ($statusName).',
+            ),
+            statusFailureBlocked => (
+              stateCode: 'installBlocked',
+              errorCode: WhatMashErrorCodes.updateInstallBlocked,
+              severity: ErrorSeverity.recoverable,
+              retryable: true,
+              defaultCause:
+                  'PackageInstaller blocked the update installation ($statusName).',
+            ),
+            statusFailureAborted => (
+              stateCode: 'installCancelled',
+              errorCode: WhatMashErrorCodes.updateInstallUserCancelled,
+              severity: ErrorSeverity.warning,
+              retryable: true,
+              defaultCause:
+                  'PackageInstaller session was aborted by the user or system ($statusName).',
+            ),
+            statusFailureInvalid => (
+              stateCode: 'installInvalid',
+              errorCode: WhatMashErrorCodes.updateApkInvalid,
+              severity: ErrorSeverity.critical,
+              retryable: true,
+              defaultCause:
+                  'PackageInstaller rejected an invalid APK ($statusName).',
+            ),
+            statusFailureConflict => (
+              stateCode: 'installConflict',
+              errorCode: WhatMashErrorCodes.updateInstallConflict,
+              severity: ErrorSeverity.critical,
+              retryable: false,
+              defaultCause:
+                  'PackageInstaller detected a package or signature conflict ($statusName).',
+            ),
+            statusFailureStorage => (
+              stateCode: 'installStorageFailure',
+              errorCode: WhatMashErrorCodes.updateInstallStorageFailure,
+              severity: ErrorSeverity.recoverable,
+              retryable: true,
+              defaultCause:
+                  'PackageInstaller failed due to insufficient storage ($statusName).',
+            ),
+            statusFailureIncompatible => (
+              stateCode: 'installIncompatible',
+              errorCode: WhatMashErrorCodes.updateInstallIncompatible,
+              severity: ErrorSeverity.critical,
+              retryable: false,
+              defaultCause:
+                  'PackageInstaller reported device or ABI incompatibility ($statusName).',
+            ),
+            statusFailureTimeout => (
+              stateCode: 'installTimeout',
+              errorCode: WhatMashErrorCodes.updateInstallTimeout,
+              severity: ErrorSeverity.recoverable,
+              retryable: true,
+              defaultCause: 'PackageInstaller session timed out ($statusName).',
+            ),
+            _ => (
+              stateCode: 'installFailed',
+              errorCode: WhatMashErrorCodes.updateInstallFailed,
+              severity: ErrorSeverity.recoverable,
+              retryable: true,
+              defaultCause:
+                  'PackageInstaller returned an unrecognized status code '
+                  '(${statusCode ?? 'null'} / $statusName).',
+            ),
+          };
 
     return AppDiagnosticError.create(
       stateCode: mapping.stateCode,

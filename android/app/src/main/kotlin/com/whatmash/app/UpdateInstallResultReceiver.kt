@@ -49,6 +49,7 @@ class UpdateInstallResultReceiver : BroadcastReceiver() {
                             "nativeStatusCode" to status,
                             "nativeStatusName" to "STATUS_PENDING_USER_ACTION",
                             "nativeStatusMessage" to "Missing installer confirmation intent.",
+                            "androidSdkInt" to Build.VERSION.SDK_INT,
                             "sessionId" to sessionIdOrNull,
                             "attemptId" to attemptId,
                             "phase" to "pending_user_action",
@@ -63,6 +64,7 @@ class UpdateInstallResultReceiver : BroadcastReceiver() {
                         "type" to "install_pending_user_action",
                         "sessionId" to sessionIdOrNull,
                         "attemptId" to attemptId,
+                        "androidSdkInt" to Build.VERSION.SDK_INT,
                         "nativeStatusCode" to PackageInstaller.STATUS_PENDING_USER_ACTION,
                         "nativeStatusName" to "STATUS_PENDING_USER_ACTION",
                         "versionName" to versionName
@@ -100,6 +102,7 @@ class UpdateInstallResultReceiver : BroadcastReceiver() {
                         "versionName" to versionName,
                         "sessionId" to sessionIdOrNull,
                         "attemptId" to attemptId,
+                        "androidSdkInt" to Build.VERSION.SDK_INT,
                         "nativeStatusCode" to PackageInstaller.STATUS_SUCCESS,
                         "nativeStatusName" to "STATUS_SUCCESS"
                     )
@@ -114,6 +117,7 @@ class UpdateInstallResultReceiver : BroadcastReceiver() {
                         "status" to status,
                         "message" to cancelledMessage,
                         "errorCode" to errorCode,
+                        "androidSdkInt" to Build.VERSION.SDK_INT,
                         "nativeStatusCode" to status,
                         "nativeStatusName" to nativeStatusName,
                         "nativeStatusMessage" to cancelledMessage,
@@ -132,6 +136,7 @@ class UpdateInstallResultReceiver : BroadcastReceiver() {
                         "status" to status,
                         "message" to failureMessage,
                         "errorCode" to errorCode,
+                        "androidSdkInt" to Build.VERSION.SDK_INT,
                         "nativeStatusCode" to status,
                         "nativeStatusName" to nativeStatusName,
                         "nativeStatusMessage" to failureMessage,

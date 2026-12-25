@@ -76,6 +76,7 @@ class _MockBridge extends NativeBridgeService {
         'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
   );
   bool installReturn = true;
+  int _nextSessionId = 500;
   final _events = StreamController<Map<dynamic, dynamic>>.broadcast();
 
   @override
@@ -98,6 +99,20 @@ class _MockBridge extends NativeBridgeService {
     required String apkPath,
     required String versionName,
   }) async => installReturn;
+  @override
+  Future<ApkInstallLaunchResult> installApkWithResult({
+    required String apkPath,
+    required String versionName,
+    String? attemptId,
+  }) async {
+    return ApkInstallLaunchResult(
+      launched: installReturn,
+      sessionId: installReturn ? _nextSessionId++ : null,
+      attemptId: attemptId,
+      phase: installReturn ? 'commit_session' : 'verify_archive',
+    );
+  }
+
   @override
   Stream<Map<dynamic, dynamic>> get updateEventsStream => _events.stream;
   Future<void> close() => _events.close();
@@ -224,27 +239,49 @@ void main() {
           expect(service.state.stage, UpdateStage.readyToInstall);
 
           // 3. User declines installer -> retry still works!
-          await service.handleUpdateEvent({'type': 'install_cancelled'});
+          expect(await service.prepareAndInstallUpdate(), isTrue);
+          await service.handleUpdateEvent({
+            'type': 'install_cancelled',
+            'sessionId': service.state.activeInstallSessionId,
+            'attemptId': service.state.activeInstallAttemptId,
+          });
           expect(service.state.settings.highestInstalledVersionCode, 0);
-          expect((await service.checkForUpdate())?.versionCode, 8);
+          final m3 = await service.checkForUpdate();
+          expect(m3?.versionCode, 8);
+          expect(await service.downloadAndVerifyUpdate(m3!), isNotNull);
 
           // 4. Installer reports failure -> retry still works!
+          expect(await service.prepareAndInstallUpdate(), isTrue);
           await service.handleUpdateEvent({
             'type': 'install_failed',
+            'sessionId': service.state.activeInstallSessionId,
+            'attemptId': service.state.activeInstallAttemptId,
             'status': 'INSTALL_FAILED',
             'message': 'boom',
           });
           expect(service.state.settings.highestInstalledVersionCode, 0);
-          expect((await service.checkForUpdate())?.versionCode, 8);
+          final m4 = await service.checkForUpdate();
+          expect(m4?.versionCode, 8);
+          expect(await service.downloadAndVerifyUpdate(m4!), isNotNull);
 
           // 5. Installer reports success, BUT installed version is still 7 (mismatch)!
-          await service.handleUpdateEvent({'type': 'install_success'});
+          expect(await service.prepareAndInstallUpdate(), isTrue);
+          await service.handleUpdateEvent({
+            'type': 'install_success',
+            'sessionId': service.state.activeInstallSessionId,
+            'attemptId': service.state.activeInstallAttemptId,
+          });
           expect(service.state.stage, UpdateStage.error);
           expect(service.state.errorCode, 'install_version_mismatch');
           expect(service.state.settings.highestInstalledVersionCode, 0);
-          expect((await service.checkForUpdate())?.versionCode, 8);
+          final m5 = await service.checkForUpdate();
+          expect(m5?.versionCode, 8);
+          expect(await service.downloadAndVerifyUpdate(m5!), isNotNull);
 
           // 6. Installer reports success AND installed version actually upgraded to 8!
+          expect(await service.prepareAndInstallUpdate(), isTrue);
+          final finalSessionId = service.state.activeInstallSessionId;
+          final finalAttemptId = service.state.activeInstallAttemptId;
           bridge.installedInfo = const InstalledAppInfo(
             packageId: UpdatePublicKey.expectedPackageId,
             versionName: '2.1.1',
@@ -252,7 +289,11 @@ void main() {
             signingCertSha256:
                 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
           );
-          await service.handleUpdateEvent({'type': 'install_success'});
+          await service.handleUpdateEvent({
+            'type': 'install_success',
+            'sessionId': finalSessionId,
+            'attemptId': finalAttemptId,
+          });
           expect(service.state.stage, UpdateStage.installed);
           expect(service.state.settings.highestInstalledVersionCode, 8);
           expect(service.state.settings.pendingVersionCode, isNull);

@@ -1,7 +1,7 @@
-# WhatMash — Test Report (`v2.1.2+9`)
+# WhatMash — Test Report (`v2.1.3+10`)
 
 **Date:** 2026-12-25  
-**Version:** `2.1.2+9` (`com.whatmash.app`)  
+**Version:** `2.1.3+10` (`com.whatmash.app`)
 **Flutter / Dart:** Flutter `3.44.2` (stable) / Dart `3.12.2`  
 **Database Schema:** `v6` (`36` tables)
 
@@ -9,14 +9,20 @@
 
 | Command | Result |
 |---|---|
-| `dart format --output=none --set-exit-if-changed .` | **PASS** — `143 files (0 changed)` |
-| `flutter analyze` | **PASS** — `No issues found! (ran in 2.9s)` |
-| `flutter test -r compact` | **PASS** — **`359 passed, 1 skipped, 0 failed`** (skipped test is opt-in `WHATMASH_LOCAL_ZIRAAT_DIR`) |
-| `node --test scripts/lan-diagnostics-bridge/test-bridge.mjs` | **PASS** — **`5 passed, 0 failed`** |
-| `node --test scripts/lan-update-server/*.test.mjs` | **PASS** — **`12 passed, 0 failed`** (`6` Ed25519 key continuity + `6` server startup verification) |
-| `./scripts/build-and-publish-lan.sh --no-server` + live `verify-live-server.mjs` | **PASS** — all 7 build/publish stages + live pinned HTTPS verification |
-| `flutter build apk --release` | **PASS** — `build/app/outputs/flutter-apk/app-release.apk` (`85,211,429 bytes` / `85.2 MB`, SHA-256 `cfaa191feafd46457e4b049888985eda67c1534be178c6351ee4bd9a22b0fb64`) |
+| `dart format --output=none --set-exit-if-changed .` | **PASS** — `144 files (0 changed)` |
+| `flutter analyze` | **PASS** — `No issues found!` |
+| `flutter test -r compact` | **PASS** — **`372 passed, 1 skipped, 0 failed`** (skipped test is opt-in `WHATMASH_LOCAL_ZIRAAT_DIR`) |
+| `node --test scripts/lan-update-server/*.test.mjs scripts/lan-diagnostics-bridge/test-bridge.mjs` | **PASS** — **`17 passed, 0 failed`** (`6` Ed25519 key continuity + `6` server startup + `5` diagnostics bridge) |
+| `(cd android && JAVA_HOME=/home/linuxbrew/.linuxbrew/opt/openjdk@17 ./gradlew :app:compileReleaseKotlin)` | **PASS** — `BUILD SUCCESSFUL` (no `junit` JVM unit-test harness configured/cached) |
+| `./scripts/build-and-publish-lan.sh --channel lan_dev --host 192.168.1.108 --port 8443 ...` + live `verify-live-server.mjs` | **PASS** — all 7 build/publish stages + live pinned HTTPS verification |
+| `flutter build apk --release` | **PASS** — `build/app/outputs/flutter-apk/app-release.apk` (`85,244,197 bytes` / `85.2 MB`, SHA-256 `5d1145a56f0d326cb7ac1060be8f4e8e18c7b6688de61aa39de11210fbb35be9`) |
 | `apksigner verify --verbose --print-certs` | **PASS** — APK Signature Scheme v2: `true`, 1 signer, cert SHA-256 `2ebe242a500eb752a3f88fbe221540a694a1d1508b61d352ad8607f1bb9ccfc7` |
+
+## Rescue Release Replay Recovery Suite (`v2.1.3+10`)
+
+| File | Coverage |
+|---|---|
+| `test/lan_update_replay_recovery_test.dart` | Exact replay/pending rules (`7→10`, `9→9`, `9+pending10→10`, `9+pending10→11`, `9+pending10→8`, `highestInstalled=9+pending9`), download/hash/cert/cancel/install/post-install failure isolation, process restart recovery, legacy `highest_verified=9` migration, missing/stale install event ID rejection, fail-closed missing expected version/cert/sessionId & double-tap guard, API 33 vs 34/35 status `8` guard |
 
 ## Additional Final QA & Hardening Suites (`v2.1.2+9`)
 
@@ -40,7 +46,7 @@
 | `scripts/lan-update-server/keygen.test.mjs` (`6 passed`) | Clean bootstrap, matching reuse, missing private key, missing public key, mismatched pair, refuse silent trust-root replacement |
 | `scripts/lan-update-server/server-startup.test.mjs` (`6 passed`) | Pinned HTTPS verification & clean shutdown, occupied port, invalid TLS pin, missing APK, tampered manifest, unreachable endpoint |
 
-**Total:** **`359` Dart tests passed, `1` opt-in skipped + `17` Node.js tests passed (`0` failures)**.
+**Total:** **`372` Dart tests passed, `1` opt-in skipped + `17` Node.js tests passed (`0` failures)**.
 
 ## On-Device / Emulator Status
 - **BLOCKED — no physical Android device or emulator attached (`adb devices -l` returned empty).**

@@ -1836,7 +1836,9 @@ void main() {
         );
         final bridge = _FakeNativeBridge();
         final notifAdapter = _FakeNotificationAdapter();
-        SharedPreferences.setMockInitialValues(<String, Object>{});
+        SharedPreferences.setMockInitialValues(<String, Object>{
+          'lan_update_trusted_signing_cert_sha256': 'a' * 64,
+        });
         final prefs = await SharedPreferences.getInstance();
         final service = LanUpdateService(
           db: migratedDb,
@@ -2030,7 +2032,9 @@ void main() {
             ),
           );
 
-          SharedPreferences.setMockInitialValues(<String, Object>{});
+          SharedPreferences.setMockInitialValues(<String, Object>{
+            'lan_update_trusted_signing_cert_sha256': 'a' * 64,
+          });
           final prefs = await SharedPreferences.getInstance();
           db = AppDatabase.forTesting(
             DatabaseConnection(

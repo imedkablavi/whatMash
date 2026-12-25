@@ -3,7 +3,7 @@ set -euo pipefail
 
 # WhatMash — One-command build, verify, sign, and publish to local LAN update server.
 # Usage:
-#   ./scripts/build-and-publish-lan.sh [--channel lan_dev] [--port 8443] [--changelog "..."] [--no-server] [--http]
+#   ./scripts/build-and-publish-lan.sh [--channel lan_dev] [--host 192.168.1.108] [--port 8443] [--changelog "..."] [--no-server] [--http]
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -14,6 +14,7 @@ PID_FILE="$DIST_DIR/.server.pid"
 LOG_FILE="$DIST_DIR/server.log"
 
 CHANNEL="lan_dev"
+HOST_OVERRIDE=""
 PORT="${WHATMASH_UPDATE_PORT:-8443}"
 CHANGELOG="LAN development release"
 START_SERVER="true"
@@ -25,6 +26,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --channel)
       CHANNEL="$2"
+      shift 2
+      ;;
+    --host)
+      HOST_OVERRIDE="$2"
       shift 2
       ;;
     --port)
@@ -128,7 +133,11 @@ node "$SERVER_DIR/sign-manifest.mjs" \
 
 if [[ "$START_SERVER" == "true" ]]; then
   echo "[7/7] Starting/refreshing LAN update server on port $PORT..."
-  LAN_HOST="$(node --input-type=module -e "import { detectPrimaryLanIpv4 } from '$SERVER_DIR/keygen.mjs'; console.log(detectPrimaryLanIpv4() || '127.0.0.1');")"
+  if [[ -n "$HOST_OVERRIDE" ]]; then
+    LAN_HOST="$HOST_OVERRIDE"
+  else
+    LAN_HOST="$(node --input-type=module -e "import { detectPrimaryLanIpv4 } from '$SERVER_DIR/keygen.mjs'; console.log(detectPrimaryLanIpv4() || '127.0.0.1');")"
+  fi
   PROTO="https"
   if [[ "$USE_HTTP" == "true" ]]; then
     PROTO="http"

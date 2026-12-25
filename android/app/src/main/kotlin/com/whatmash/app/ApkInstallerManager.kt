@@ -27,17 +27,21 @@ object ApkInstallerManager {
     const val EXTRA_ATTEMPT_ID = "attemptId"
     const val EXTRA_SESSION_ID = "sessionId"
     private const val ACTION_INSTALL_RESULT_PREFIX = "com.whatmash.app.ACTION_INSTALL_RESULT."
-    private const val STATUS_FAILURE_TIMEOUT_FALLBACK = 8
     private const val SESSION_APK_NAME = "whatmash_update.apk"
 
     /**
-     * Maps an Android [PackageInstaller] `STATUS_*` code to `(errorCode, nativeStatusName, retryable)`.
+     * Maps an Android [PackageInstaller] `STATUS_*` code for a specific API level
+     * to `(errorCode, nativeStatusName, retryable)`.
+     *
+     * `PackageInstaller.STATUS_FAILURE_TIMEOUT` (8) was introduced in Android 14
+     * (API 34 / [Build.VERSION_CODES.UPSIDE_DOWN_CAKE]). On older API levels,
+     * status `8` must NOT be misclassified as a timeout.
      */
-    fun mapNativeStatus(status: Int): Triple<String, String, Boolean> {
-        val statusTimeout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            PackageInstaller.STATUS_FAILURE_TIMEOUT
-        } else {
-            STATUS_FAILURE_TIMEOUT_FALLBACK
+    fun mapNativeStatusForApi(status: Int, sdkInt: Int): Triple<String, String, Boolean> {
+        if (sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            status == PackageInstaller.STATUS_FAILURE_TIMEOUT
+        ) {
+            return Triple("update_install_timeout", "STATUS_FAILURE_TIMEOUT", true)
         }
         return when (status) {
             PackageInstaller.STATUS_PENDING_USER_ACTION ->
@@ -58,12 +62,16 @@ object ApkInstallerManager {
                 Triple("update_install_storage_failure", "STATUS_FAILURE_STORAGE", true)
             PackageInstaller.STATUS_FAILURE_INCOMPATIBLE ->
                 Triple("update_install_incompatible", "STATUS_FAILURE_INCOMPATIBLE", false)
-            statusTimeout ->
-                Triple("update_install_timeout", "STATUS_FAILURE_TIMEOUT", true)
             else ->
                 Triple("update_install_failed", "STATUS_UNKNOWN_$status", true)
         }
     }
+
+    /**
+     * Maps an Android [PackageInstaller] `STATUS_*` code on the current device API level.
+     */
+    fun mapNativeStatus(status: Int): Triple<String, String, Boolean> =
+        mapNativeStatusForApi(status, Build.VERSION.SDK_INT)
 
     private fun isInsideAppSandbox(context: Context, file: File): Boolean {
         val canonicalPath = try {

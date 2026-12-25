@@ -509,17 +509,28 @@ void main() {
     );
 
     test(
-      '5. 7 -> 8 with highestInstalled=8 and authorizedPendingVersionCode=8 is valid retry',
+      '5. 7 -> 8 with highestInstalled=7, legacyHighestVerified=8 and authorizedPendingVersionCode=8 is valid retry; highestInstalled=8 rejects',
       () async {
         final m = await _signManifest(keyPair: keyPair, versionCode: 8);
-        final r = await verifier.verify(
+        final rLegacyRetry = await verifier.verify(
           rawManifest: m,
           installedVersionCode: 7,
-          highestVerifiedVersionCode: 8,
+          highestInstalledVersionCode: 7,
+          legacyHighestVerifiedVersionCode: 8,
           authorizedPendingVersionCode: 8,
         );
-        expect(r.isValid, isTrue);
-        expect(r.manifest?.versionCode, 8);
+        expect(rLegacyRetry.isValid, isTrue);
+        expect(rLegacyRetry.usedPendingAuthorization, isTrue);
+        expect(rLegacyRetry.manifest?.versionCode, 8);
+
+        final rInstalledBlock = await verifier.verify(
+          rawManifest: m,
+          installedVersionCode: 7,
+          highestInstalledVersionCode: 8,
+          authorizedPendingVersionCode: 8,
+        );
+        expect(rInstalledBlock.isValid, isFalse);
+        expect(rInstalledBlock.errorCode, 'replay_rejected');
       },
     );
 

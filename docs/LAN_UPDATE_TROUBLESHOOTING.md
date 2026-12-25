@@ -1,4 +1,13 @@
-# WhatMash — LAN Update Troubleshooting Guide (`v2.1.2+9`)
+# WhatMash — LAN Update Troubleshooting Guide (`v2.1.3+10`)
+
+## Legacy `2.1.0+7` Replay Rejection (`Version replay/rollback rejected: 9 <= 9`)
+- **Root cause:** In `2.1.0+7` (`chore/prepare-github-review`), `LanUpdateService.checkForUpdate()` persisted `lan_update_highest_verified_version_code = manifest.versionCode` immediately on manifest discovery (before download or install). Discovering `2.1.2+9` saved `9`, blocking later retries with `9 <= 9`.
+- **Recovery:** Shipped forward-only rescue release **`2.1.3+10`** (`versionCode = 10 > 9`) signed with the same release certificate, Ed25519 key, and TLS pin. No app data clearing is required.
+- **Permanent fix in `2.1.3+10`:**
+  - `highestInstalledVersionCode` never advances until post-install package ID, exact `versionCode`, signing certificate, and DB integrity checks pass.
+  - `pendingVersionCode` only authorizes retrying that exact version against legacy high-water marks (never against `highestInstalledVersionCode`).
+  - `pendingInstallAttemptId`, `pendingInstallSessionId`, and `trustedSigningCertSha256` persist safely across process restarts; missing/stale event IDs and missing certs/versions fail closed.
+  - `ApkInstallerManager.mapNativeStatusForApi(status, sdkInt)` and `PackageInstallerStatusMapper.fromNativeStatus(..., androidSdkInt: ...)` classify status `8` as `STATUS_FAILURE_TIMEOUT` **only** on Android API 34+, and as `STATUS_UNKNOWN_8` / `update_install_failed` on API `< 34`.
 
 ## What Was Numeric Rejection Code `8`?
 On Android API 34+ (`targetSdk = 35`), **`PackageInstaller.STATUS_FAILURE_TIMEOUT = 8`**.

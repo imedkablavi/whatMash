@@ -51,7 +51,11 @@ class LanUpdateService {
     this._allowLoopbackForTesting = false,
     this._isArabicProvider,
     this._installTimeout = const Duration(minutes: 3),
-  }) : _manifestVerifier = manifestVerifier ?? ManifestVerifier();
+    String? trustedSigningCertFallback = kDefaultReleaseSigningCertSha256,
+  }) : _manifestVerifier = manifestVerifier ?? ManifestVerifier(),
+       _trustedSigningCertFallback = normalizeSha256(
+         trustedSigningCertFallback,
+       );
 
   final AppDatabase _db;
   final NativeBridgeService _nativeBridge;
@@ -65,6 +69,7 @@ class LanUpdateService {
   final bool _allowLoopbackForTesting;
   final bool Function()? _isArabicProvider;
   final Duration _installTimeout;
+  final String? _trustedSigningCertFallback;
 
   static const String _prefChannel = 'lan_update_channel';
   static const String _prefAutoCheckOnOpen = 'lan_update_auto_check_on_open';
@@ -82,6 +87,12 @@ class LanUpdateService {
       'lan_update_highest_installed_version_code';
   static const String _prefPendingVersionCode =
       'lan_update_pending_version_code';
+  static const String _prefPendingInstallAttemptId =
+      'lan_update_pending_install_attempt_id';
+  static const String _prefPendingInstallSessionId =
+      'lan_update_pending_install_session_id';
+  static const String _prefTrustedSigningCertSha256 =
+      'lan_update_trusted_signing_cert_sha256';
   static const String _prefLastVerifiedApkSha256 =
       'lan_update_last_verified_apk_sha256';
   static const String _prefPreUpdateBackupKey =
@@ -100,6 +111,7 @@ class LanUpdateService {
 
   bool _isChecking = false;
   bool _isDownloading = false;
+  bool _isPreparingInstall = false;
   bool _downloadCancelled = false;
   String? _downloadCancelReason;
   String? _activeDownloadWifiFingerprint;
@@ -139,20 +151,29 @@ class LanUpdateService {
         return;
       }
 
-      final diagnostic = PackageInstallerStatusMapper.fromNativeStatus(
-        PackageInstallerStatusMapper.statusFailureTimeout,
-        nativeMessage:
+      final diagnostic = AppDiagnosticError.create(
+        stateCode: 'installTimeout',
+        errorCode: WhatMashErrorCodes.updateInstallTimeout,
+        domain: ErrorDomain.update,
+        phase: 'install_watchdog_timeout',
+        retryable: true,
+        severity: ErrorSeverity.recoverable,
+        technicalCause:
             'Android PackageInstaller did not report a terminal result '
             'within ${_installTimeout.inSeconds}s.',
-        phase: 'install',
-        sessionId: sessionId ?? state.activeInstallSessionId,
-        attemptId: attemptId ?? state.activeInstallAttemptId,
-        extraContext: {
+        contextDetails: {
+          if (sessionId != null || state.activeInstallSessionId != null)
+            'sessionId': (sessionId ?? state.activeInstallSessionId).toString(),
+          if (attemptId != null || state.activeInstallAttemptId != null)
+            'attemptId': (attemptId ?? state.activeInstallAttemptId)!,
           if (targetVersionCode != null)
             'targetVersionCode': targetVersionCode.toString(),
           if (targetVersionName != null && targetVersionName.trim().isNotEmpty)
             'targetVersionName': targetVersionName.trim(),
         },
+      );
+      unawaited(
+        saveSettings(state.settings.copyWith(clearPendingInstallSession: true)),
       );
       _emit(
         state.copyWith(
@@ -355,38 +376,26 @@ class LanUpdateService {
     int? sessionId,
     String? attemptId,
   }) {
-    final hasActiveAttempt = state.activeInstallAttemptId != null;
-    final hasActiveSession = state.activeInstallSessionId != null;
+    final activeAttemptId =
+        state.activeInstallAttemptId ?? state.settings.pendingInstallAttemptId;
+    final activeSessionId =
+        state.activeInstallSessionId ?? state.settings.pendingInstallSessionId;
 
-    // Fail closed when no install attempt is active: ignore late/replayed
-    // failure/cancel/pending events so they can never resurrect a dead spinner.
-    // Allow install_success recovery only when a pending version is persisted.
-    if (!hasActiveAttempt && !hasActiveSession) {
-      if (state.stage != UpdateStage.installing) {
-        if (eventType == 'install_success' &&
-            state.settings.pendingVersionCode != null) {
-          return false;
-        }
-        return true;
-      }
-      return false;
+    // Fail closed unless both a correlation attemptId and sessionId are active
+    // (in memory or persisted across a process restart) and match verbatim.
+    if (activeAttemptId == null ||
+        activeAttemptId.isEmpty ||
+        activeSessionId == null ||
+        activeSessionId < 0) {
+      return true;
     }
-
-    // While an attempt/session is active, require exact match when present and
-    // reject blank/missing IDs when we are already correlating on them.
-    if (hasActiveAttempt) {
-      if (attemptId == null ||
-          attemptId.isEmpty ||
-          attemptId != state.activeInstallAttemptId) {
-        return true;
-      }
+    if (attemptId == null ||
+        attemptId.isEmpty ||
+        sessionId == null ||
+        sessionId < 0) {
+      return true;
     }
-    if (hasActiveSession) {
-      if (sessionId == null || sessionId != state.activeInstallSessionId) {
-        return true;
-      }
-    }
-    return false;
+    return attemptId != activeAttemptId || sessionId != activeSessionId;
   }
 
   void dispose() {
@@ -444,6 +453,13 @@ class LanUpdateService {
     return client;
   }
 
+  static final RegExp _sha256HexRegex = RegExp(r'^[0-9a-f]{64}$');
+
+  static bool _isValidSha256Hex(String? value) {
+    if (value == null) return false;
+    return _sha256HexRegex.hasMatch(value);
+  }
+
   static String? normalizeSha256(String? raw) {
     if (raw == null) return null;
     final clean = raw
@@ -482,7 +498,36 @@ class LanUpdateService {
     final highestCode = prefs.getInt(_prefHighestVerifiedVersionCode) ?? 0;
     final highestInstalledCode =
         prefs.getInt(_prefHighestInstalledVersionCode) ?? 0;
+    final normalizedHighestInstalled = highestInstalledCode < 0
+        ? 0
+        : highestInstalledCode;
     final pendingVersionCode = prefs.getInt(_prefPendingVersionCode);
+    final normalizedPendingVersionCode =
+        (pendingVersionCode != null &&
+            pendingVersionCode > 0 &&
+            pendingVersionCode > normalizedHighestInstalled)
+        ? pendingVersionCode
+        : null;
+    final rawPendingAttemptId = prefs.getString(_prefPendingInstallAttemptId);
+    final normalizedPendingAttemptId =
+        (normalizedPendingVersionCode != null &&
+            rawPendingAttemptId != null &&
+            rawPendingAttemptId.trim().isNotEmpty)
+        ? rawPendingAttemptId.trim()
+        : null;
+    final rawPendingSessionId = prefs.getInt(_prefPendingInstallSessionId);
+    final normalizedPendingSessionId =
+        (normalizedPendingVersionCode != null &&
+            rawPendingSessionId != null &&
+            rawPendingSessionId >= 0)
+        ? rawPendingSessionId
+        : null;
+    final rawTrustedCert = normalizeSha256(
+      prefs.getString(_prefTrustedSigningCertSha256),
+    );
+    final normalizedTrustedCert = _isValidSha256Hex(rawTrustedCert)
+        ? rawTrustedCert
+        : null;
     final lastVerifiedApkSha256 = prefs.getString(_prefLastVerifiedApkSha256);
 
     final loaded = LanUpdateSettings(
@@ -505,12 +550,11 @@ class LanUpdateService {
           ? DateTime.tryParse(lastInstalledStr)
           : null,
       highestVerifiedVersionCode: highestCode < 0 ? 0 : highestCode,
-      highestInstalledVersionCode: highestInstalledCode < 0
-          ? 0
-          : highestInstalledCode,
-      pendingVersionCode: (pendingVersionCode != null && pendingVersionCode > 0)
-          ? pendingVersionCode
-          : null,
+      highestInstalledVersionCode: normalizedHighestInstalled,
+      pendingVersionCode: normalizedPendingVersionCode,
+      pendingInstallAttemptId: normalizedPendingAttemptId,
+      pendingInstallSessionId: normalizedPendingSessionId,
+      trustedSigningCertSha256: normalizedTrustedCert,
       lastVerifiedApkSha256:
           (lastVerifiedApkSha256 != null &&
               lastVerifiedApkSha256.trim().isNotEmpty)
@@ -588,6 +632,38 @@ class LanUpdateService {
       await prefs.remove(_prefPendingVersionCode);
     }
 
+    if (settings.pendingInstallAttemptId != null &&
+        settings.pendingInstallAttemptId!.trim().isNotEmpty) {
+      await prefs.setString(
+        _prefPendingInstallAttemptId,
+        settings.pendingInstallAttemptId!.trim(),
+      );
+    } else {
+      await prefs.remove(_prefPendingInstallAttemptId);
+    }
+
+    if (settings.pendingInstallSessionId != null &&
+        settings.pendingInstallSessionId! >= 0) {
+      await prefs.setInt(
+        _prefPendingInstallSessionId,
+        settings.pendingInstallSessionId!,
+      );
+    } else {
+      await prefs.remove(_prefPendingInstallSessionId);
+    }
+
+    final normalizedTrustedCert = normalizeSha256(
+      settings.trustedSigningCertSha256,
+    );
+    if (_isValidSha256Hex(normalizedTrustedCert)) {
+      await prefs.setString(
+        _prefTrustedSigningCertSha256,
+        normalizedTrustedCert!,
+      );
+    } else {
+      await prefs.remove(_prefTrustedSigningCertSha256);
+    }
+
     if (settings.lastVerifiedApkSha256 != null &&
         settings.lastVerifiedApkSha256!.trim().isNotEmpty) {
       await prefs.setString(
@@ -618,9 +694,26 @@ class LanUpdateService {
     );
   }
 
+  Future<LanUpdateSettings> _persistTrustedCertIfMissing(
+    LanUpdateSettings settings,
+    InstalledAppInfo? installed,
+  ) async {
+    if (_isValidSha256Hex(normalizeSha256(settings.trustedSigningCertSha256))) {
+      return settings;
+    }
+    final cert = normalizeSha256(installed?.signingCertSha256);
+    if (!_isValidSha256Hex(cert)) {
+      return settings;
+    }
+    final updated = settings.copyWith(trustedSigningCertSha256: cert);
+    await saveSettings(updated);
+    return updated;
+  }
+
   Future<void> refreshEnvironmentStatus() async {
-    final settings = await loadSettings();
+    var settings = await loadSettings();
     final installed = await _nativeBridge.getInstalledAppInfo();
+    settings = await _persistTrustedCertIfMissing(settings, installed);
     final onWifi = _allowLoopbackForTesting || await _nativeBridge.isOnWifi();
     final localNetOk = await _nativeBridge.isLocalNetworkPermissionGranted();
     final canInstall = await _nativeBridge.canRequestPackageInstalls();
@@ -819,7 +912,7 @@ class LanUpdateService {
     _isChecking = true;
 
     try {
-      final settings = await loadSettings();
+      var settings = await loadSettings();
       if (settings.channel == UpdateChannel.disabled) {
         return null;
       }
@@ -846,7 +939,9 @@ class LanUpdateService {
       }
 
       final installed = await _nativeBridge.getInstalledAppInfo();
-      if (installed == null || installed.packageId.isEmpty) {
+      if (installed == null ||
+          installed.packageId != UpdatePublicKey.expectedPackageId ||
+          installed.versionCode <= 0) {
         _emit(
           state.copyWith(
             stage: UpdateStage.error,
@@ -862,9 +957,12 @@ class LanUpdateService {
         return null;
       }
 
+      settings = await _persistTrustedCertIfMissing(settings, installed);
+
       _emit(
         state.copyWith(
           installedInfo: installed,
+          settings: settings,
           isOnWifi: true,
           clearError: true,
           stage: UpdateStage.checking,
@@ -968,7 +1066,7 @@ class LanUpdateService {
       final verification = await _manifestVerifier.verify(
         rawManifest: decoded,
         installedVersionCode: installed.versionCode,
-        highestVerifiedVersionCode: settings.highestInstalledVersionCode,
+        highestInstalledVersionCode: settings.highestInstalledVersionCode,
         expectedChannel: channelName,
         authorizedPendingVersionCode: settings.pendingVersionCode,
       );
@@ -1016,6 +1114,7 @@ class LanUpdateService {
       final updatedSettings = settings.copyWith(
         lastCheckedAt: now,
         pendingVersionCode: manifest.versionCode,
+        clearPendingInstallSession: true,
       );
       await saveSettings(updatedSettings);
 
@@ -1320,8 +1419,8 @@ class LanUpdateService {
         );
       }
 
-      if (apkVerification.packageId != null &&
-          apkVerification.packageId!.isNotEmpty &&
+      if (apkVerification.packageId == null ||
+          apkVerification.packageId!.isEmpty ||
           apkVerification.packageId != UpdatePublicKey.expectedPackageId) {
         throw _UpdateFlowException(
           'wrong_package_id',
@@ -1329,7 +1428,7 @@ class LanUpdateService {
         );
       }
 
-      if (apkVerification.versionCode != null &&
+      if (apkVerification.versionCode == null ||
           apkVerification.versionCode != manifest.versionCode) {
         throw _UpdateFlowException(
           'version_mismatch',
@@ -1338,16 +1437,18 @@ class LanUpdateService {
       }
 
       final apkCert = normalizeSha256(apkVerification.signingCertSha256);
-      final installedCert = normalizeSha256(
+      final expectedCert = normalizeSha256(
         apkVerification.installedSigningCertSha256 ??
-            state.installedInfo?.signingCertSha256,
+            settings.trustedSigningCertSha256 ??
+            state.installedInfo?.signingCertSha256 ??
+            _trustedSigningCertFallback,
       );
-      if (apkCert != null &&
-          installedCert != null &&
-          !_constantTimeEquals(apkCert, installedCert)) {
+      if (!_isValidSha256Hex(apkCert) ||
+          !_isValidSha256Hex(expectedCert) ||
+          !_constantTimeEquals(apkCert!, expectedCert!)) {
         throw const _UpdateFlowException(
           'signing_cert_mismatch',
-          'APK signing certificate does not match the installed app.',
+          'APK signing certificate is missing or does not match the trusted certificate.',
         );
       }
 
@@ -1359,6 +1460,7 @@ class LanUpdateService {
 
       final updatedSettings = settings.copyWith(
         pendingVersionCode: manifest.versionCode,
+        clearPendingInstallSession: true,
         lastVerifiedApkSha256: manifest.sha256.toLowerCase(),
       );
       await saveSettings(updatedSettings);
@@ -1461,177 +1563,240 @@ class LanUpdateService {
   // ---------------------------------------------------------------------------
 
   Future<bool> prepareAndInstallUpdate() async {
-    final apkPath = state.downloadedApkPath;
-    final manifest = state.availableManifest;
-    if (apkPath == null || manifest == null) {
-      _emit(
-        state.copyWith(
-          stage: UpdateStage.error,
-          errorCode: 'no_verified_apk',
-          errorMessage: 'No verified update APK is ready to install.',
-          diagnosticError: _buildUpdateDiagnostic(
-            code: 'no_verified_apk',
-            message: 'No verified update APK is ready to install.',
-            phase: 'install_prepare',
-          ),
-          clearActiveInstallSession: true,
-        ),
-      );
+    if (_isPreparingInstall || state.stage == UpdateStage.installing) {
       return false;
     }
-
-    final apkFile = File(apkPath);
-    if (!await apkFile.exists()) {
-      _emit(
-        state.copyWith(
-          stage: UpdateStage.error,
-          errorCode: 'apk_missing',
-          errorMessage: 'Verified update APK file is no longer present.',
-          diagnosticError: _buildUpdateDiagnostic(
-            code: 'apk_missing',
-            message: 'Verified update APK file is no longer present.',
-            phase: 'install_prepare',
-          ),
-          clearDownloadedApkPath: true,
-          clearActiveInstallSession: true,
-        ),
-      );
-      return false;
-    }
-
+    _isPreparingInstall = true;
     try {
-      await _createVerifiedPreUpdateBackup(manifest.versionCode);
-    } catch (e) {
-      _emit(
-        state.copyWith(
-          stage: UpdateStage.error,
-          errorCode: 'pre_update_backup_failed',
-          errorMessage: 'Pre-update backup failed: $e',
-          diagnosticError: _buildUpdateDiagnostic(
-            code: 'pre_update_backup_failed',
-            message: 'Pre-update backup failed: $e',
-            phase: 'pre_update_backup',
-          ),
-          clearActiveInstallSession: true,
-        ),
-      );
-      return false;
-    }
-
-    await _db
-        .into(_db.appSettings)
-        .insertOnConflictUpdate(
-          AppSettingsCompanion.insert(
-            key: _settingPendingUpdateVersionCode,
-            value: manifest.versionCode.toString(),
-            updatedAt: Value(DateTime.now()),
+      final apkPath = state.downloadedApkPath;
+      final manifest = state.availableManifest;
+      if (apkPath == null || manifest == null) {
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            errorCode: 'no_verified_apk',
+            errorMessage: 'No verified update APK is ready to install.',
+            diagnosticError: _buildUpdateDiagnostic(
+              code: 'no_verified_apk',
+              message: 'No verified update APK is ready to install.',
+              phase: 'install_prepare',
+            ),
+            clearActiveInstallSession: true,
           ),
         );
+        return false;
+      }
 
-    final canInstall = await _nativeBridge.canRequestPackageInstalls();
-    if (!canInstall) {
-      _emit(
-        state.copyWith(
-          stage: UpdateStage.readyToInstall,
-          needsInstallPermission: true,
-          clearError: true,
-          clearActiveInstallSession: true,
-        ),
+      final apkFile = File(apkPath);
+      if (!await apkFile.exists()) {
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            errorCode: 'apk_missing',
+            errorMessage: 'Verified update APK file is no longer present.',
+            diagnosticError: _buildUpdateDiagnostic(
+              code: 'apk_missing',
+              message: 'Verified update APK file is no longer present.',
+              phase: 'install_prepare',
+            ),
+            clearDownloadedApkPath: true,
+            clearActiveInstallSession: true,
+          ),
+        );
+        return false;
+      }
+
+      var settings = await loadSettings();
+      final installed =
+          state.installedInfo ?? await _nativeBridge.getInstalledAppInfo();
+      settings = await _persistTrustedCertIfMissing(settings, installed);
+      final trustedCert = normalizeSha256(
+        settings.trustedSigningCertSha256 ??
+            installed?.signingCertSha256 ??
+            _trustedSigningCertFallback,
       );
-      return false;
-    }
+      if (!_isValidSha256Hex(trustedCert)) {
+        const msg =
+            'Trusted signing certificate is unavailable; refusing to install.';
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            errorCode: 'signing_cert_mismatch',
+            errorMessage: msg,
+            diagnosticError: _buildUpdateDiagnostic(
+              code: 'signing_cert_mismatch',
+              message: msg,
+              phase: 'install_prepare',
+            ),
+            clearActiveInstallSession: true,
+          ),
+        );
+        return false;
+      }
 
-    _cancelInstallTimeoutTimer();
-    final attemptId = _generateInstallAttemptId();
-    _emit(
-      state
-          .copyWith(
-            stage: UpdateStage.installing,
-            needsInstallPermission: false,
+      try {
+        await _createVerifiedPreUpdateBackup(manifest.versionCode);
+      } catch (e) {
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            errorCode: 'pre_update_backup_failed',
+            errorMessage: 'Pre-update backup failed: $e',
+            diagnosticError: _buildUpdateDiagnostic(
+              code: 'pre_update_backup_failed',
+              message: 'Pre-update backup failed: $e',
+              phase: 'pre_update_backup',
+            ),
+            clearActiveInstallSession: true,
+          ),
+        );
+        return false;
+      }
+
+      await _db
+          .into(_db.appSettings)
+          .insertOnConflictUpdate(
+            AppSettingsCompanion.insert(
+              key: _settingPendingUpdateVersionCode,
+              value: manifest.versionCode.toString(),
+              updatedAt: Value(DateTime.now()),
+            ),
+          );
+
+      final canInstall = await _nativeBridge.canRequestPackageInstalls();
+      if (!canInstall) {
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.readyToInstall,
+            needsInstallPermission: true,
             clearError: true,
             clearActiveInstallSession: true,
-          )
-          .copyWith(
-            activeInstallAttemptId: attemptId,
-            pendingUserAction: false,
           ),
-    );
+        );
+        return false;
+      }
 
-    final launchResult = await _nativeBridge.installApkWithResult(
-      apkPath: apkPath,
-      versionName: manifest.versionName,
-      attemptId: attemptId,
-    );
-    if (!launchResult.launched) {
       _cancelInstallTimeoutTimer();
-      final resolvedAttemptId = launchResult.attemptId ?? attemptId;
-      final resolvedPhase =
-          (launchResult.phase != null && launchResult.phase!.trim().isNotEmpty)
-          ? launchResult.phase!.trim()
-          : 'install_launch';
-      final diagnostic = launchResult.nativeStatusCode != null
-          ? PackageInstallerStatusMapper.fromNativeStatus(
-              launchResult.nativeStatusCode,
-              nativeMessage: launchResult.nativeStatusMessage,
-              phase: resolvedPhase,
-              sessionId: launchResult.sessionId,
-              attemptId: resolvedAttemptId,
-              extraContext: {
-                'targetVersionCode': manifest.versionCode.toString(),
-                'targetVersionName': manifest.versionName,
-              },
+      final attemptId = _generateInstallAttemptId();
+      final preparedSettings = settings
+          .copyWith(
+            pendingVersionCode: manifest.versionCode,
+            clearPendingInstallSession: true,
+          )
+          .copyWith(pendingInstallAttemptId: attemptId);
+      await saveSettings(preparedSettings);
+
+      _emit(
+        state
+            .copyWith(
+              stage: UpdateStage.installing,
+              settings: preparedSettings,
+              installedInfo: installed ?? state.installedInfo,
+              needsInstallPermission: false,
+              clearError: true,
+              clearActiveInstallSession: true,
             )
-          : AppDiagnosticError.create(
-              stateCode: 'installLaunchFailed',
-              errorCode: _semanticLaunchErrorCode(launchResult.errorCode),
-              nativeStatusCode: launchResult.nativeStatusCode,
-              nativeStatusName: launchResult.nativeStatusName,
-              nativeStatusMessage: launchResult.nativeStatusMessage,
-              domain: ErrorDomain.update,
-              phase: resolvedPhase,
-              retryable: true,
-              severity: ErrorSeverity.recoverable,
-              technicalCause:
-                  launchResult.nativeStatusMessage ??
-                  'Could not launch Android package installer.',
-              contextDetails: {
-                'attemptId': resolvedAttemptId,
-                if (launchResult.sessionId != null)
-                  'sessionId': launchResult.sessionId.toString(),
-                'targetVersionCode': manifest.versionCode.toString(),
-                'targetVersionName': manifest.versionName,
-              },
-            );
+            .copyWith(
+              activeInstallAttemptId: attemptId,
+              pendingUserAction: false,
+            ),
+      );
+
+      final launchResult = await _nativeBridge.installApkWithResult(
+        apkPath: apkPath,
+        versionName: manifest.versionName,
+        attemptId: attemptId,
+      );
+      if (!launchResult.launched ||
+          launchResult.sessionId == null ||
+          launchResult.sessionId! < 0) {
+        _cancelInstallTimeoutTimer();
+        await saveSettings(
+          preparedSettings.copyWith(clearPendingInstallSession: true),
+        );
+        final resolvedAttemptId = launchResult.attemptId ?? attemptId;
+        final resolvedPhase =
+            (launchResult.phase != null &&
+                launchResult.phase!.trim().isNotEmpty)
+            ? launchResult.phase!.trim()
+            : 'install_launch';
+        final missingSession =
+            launchResult.launched &&
+            (launchResult.sessionId == null || launchResult.sessionId! < 0);
+        final diagnostic = launchResult.nativeStatusCode != null
+            ? PackageInstallerStatusMapper.fromNativeStatus(
+                launchResult.nativeStatusCode,
+                nativeMessage: launchResult.nativeStatusMessage,
+                phase: resolvedPhase,
+                sessionId: launchResult.sessionId,
+                attemptId: resolvedAttemptId,
+                extraContext: {
+                  'targetVersionCode': manifest.versionCode.toString(),
+                  'targetVersionName': manifest.versionName,
+                },
+              )
+            : AppDiagnosticError.create(
+                stateCode: 'installLaunchFailed',
+                errorCode: _semanticLaunchErrorCode(launchResult.errorCode),
+                nativeStatusCode: launchResult.nativeStatusCode,
+                nativeStatusName: launchResult.nativeStatusName,
+                nativeStatusMessage: launchResult.nativeStatusMessage,
+                domain: ErrorDomain.update,
+                phase: resolvedPhase,
+                retryable: true,
+                severity: ErrorSeverity.recoverable,
+                technicalCause: missingSession
+                    ? 'Missing Android PackageInstaller session ID.'
+                    : (launchResult.nativeStatusMessage ??
+                          'Could not launch Android package installer.'),
+                contextDetails: {
+                  'attemptId': resolvedAttemptId,
+                  if (launchResult.sessionId != null)
+                    'sessionId': launchResult.sessionId.toString(),
+                  'targetVersionCode': manifest.versionCode.toString(),
+                  'targetVersionName': manifest.versionName,
+                },
+              );
+
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            errorCode: diagnostic.errorCode,
+            errorMessage: diagnostic.technicalCause,
+            diagnosticError: diagnostic,
+            clearActiveInstallSession: true,
+          ),
+        );
+        return false;
+      }
+
+      final resolvedAttemptId = launchResult.attemptId ?? attemptId;
+      final resolvedSessionId = launchResult.sessionId!;
+      final activeSettings = preparedSettings.copyWith(
+        pendingInstallAttemptId: resolvedAttemptId,
+        pendingInstallSessionId: resolvedSessionId,
+      );
+      await saveSettings(activeSettings);
 
       _emit(
         state.copyWith(
-          stage: UpdateStage.error,
-          errorCode: diagnostic.errorCode,
-          errorMessage: diagnostic.technicalCause,
-          diagnosticError: diagnostic,
-          clearActiveInstallSession: true,
+          stage: UpdateStage.installing,
+          settings: activeSettings,
+          activeInstallSessionId: resolvedSessionId,
+          activeInstallAttemptId: resolvedAttemptId,
+          pendingUserAction: false,
         ),
       );
-      return false;
+      _startInstallTimeoutTimer(
+        sessionId: resolvedSessionId,
+        attemptId: resolvedAttemptId,
+        targetVersionCode: manifest.versionCode,
+        targetVersionName: manifest.versionName,
+      );
+      return true;
+    } finally {
+      _isPreparingInstall = false;
     }
-
-    final resolvedAttemptId = launchResult.attemptId ?? attemptId;
-    final resolvedSessionId = launchResult.sessionId;
-    _emit(
-      state.copyWith(
-        stage: UpdateStage.installing,
-        activeInstallSessionId: resolvedSessionId,
-        activeInstallAttemptId: resolvedAttemptId,
-        pendingUserAction: false,
-      ),
-    );
-    _startInstallTimeoutTimer(
-      sessionId: resolvedSessionId,
-      attemptId: resolvedAttemptId,
-      targetVersionCode: manifest.versionCode,
-      targetVersionName: manifest.versionName,
-    );
-    return true;
   }
 
   String _semanticLaunchErrorCode(String? rawCode) {
@@ -1736,6 +1901,7 @@ class LanUpdateService {
         _parseNativeStatusName(event['status']?.toString());
     final nativeStatusMessage =
         (event['nativeStatusMessage'] ?? event['message'])?.toString();
+    final androidSdkInt = _parseNullableInt(event['androidSdkInt']);
     final rawPhase = event['phase']?.toString().trim();
     final phase = (rawPhase != null && rawPhase.isNotEmpty)
         ? rawPhase
@@ -1786,7 +1952,7 @@ class LanUpdateService {
         }
         _cancelInstallTimeoutTimer();
         final currentInstalled = await _nativeBridge.getInstalledAppInfo();
-        final currentSettings = state.settings;
+        final currentSettings = await loadSettings();
         int? expectedVersionCode =
             currentSettings.pendingVersionCode ??
             state.availableManifest?.versionCode;
@@ -1799,12 +1965,42 @@ class LanUpdateService {
           expectedVersionCode = int.tryParse(pendingRow?.value.trim() ?? '');
         }
 
+        if (expectedVersionCode == null ||
+            expectedVersionCode <= 0 ||
+            expectedVersionCode <=
+                currentSettings.highestInstalledVersionCode) {
+          final msg =
+              'Missing or invalid expected versionCode ($expectedVersionCode) '
+              'for post-install verification.';
+          await saveSettings(
+            currentSettings.copyWith(clearPendingInstallSession: true),
+          );
+          _emit(
+            state.copyWith(
+              stage: UpdateStage.error,
+              errorCode: 'install_version_mismatch',
+              errorMessage: msg,
+              diagnosticError: _buildUpdateDiagnostic(
+                code: 'install_version_mismatch',
+                message: msg,
+                phase: 'post_install_verify',
+                stateCode: 'postInstallVersionMismatch',
+              ),
+              clearActiveInstallSession: true,
+            ),
+          );
+          break;
+        }
+
         if (currentInstalled == null ||
             currentInstalled.packageId.isEmpty ||
             currentInstalled.packageId != UpdatePublicKey.expectedPackageId) {
           final msg =
               'Installed package ID "${currentInstalled?.packageId ?? ''}" '
               'does not match "${UpdatePublicKey.expectedPackageId}".';
+          await saveSettings(
+            currentSettings.copyWith(clearPendingInstallSession: true),
+          );
           _emit(
             state.copyWith(
               stage: UpdateStage.error,
@@ -1822,12 +2018,14 @@ class LanUpdateService {
           break;
         }
 
-        if (expectedVersionCode != null &&
-            currentInstalled.versionCode != expectedVersionCode) {
+        if (currentInstalled.versionCode != expectedVersionCode) {
           final msg =
               'Installer reported success, but installed versionCode '
               '(${currentInstalled.versionCode}) does not match expected '
               '($expectedVersionCode).';
+          await saveSettings(
+            currentSettings.copyWith(clearPendingInstallSession: true),
+          );
           _emit(
             state.copyWith(
               stage: UpdateStage.error,
@@ -1853,14 +2051,19 @@ class LanUpdateService {
         final installedCert = normalizeSha256(
           currentInstalled.signingCertSha256,
         );
-        final previousCert = normalizeSha256(
-          state.installedInfo?.signingCertSha256,
+        final expectedCert = normalizeSha256(
+          currentSettings.trustedSigningCertSha256 ??
+              state.installedInfo?.signingCertSha256 ??
+              _trustedSigningCertFallback,
         );
-        if (installedCert != null &&
-            previousCert != null &&
-            !_constantTimeEquals(installedCert, previousCert)) {
+        if (!_isValidSha256Hex(installedCert) ||
+            !_isValidSha256Hex(expectedCert) ||
+            !_constantTimeEquals(installedCert!, expectedCert!)) {
           const msg =
-              'Installed APK signing certificate does not match the previous build.';
+              'Installed APK signing certificate is missing or does not match the trusted certificate.';
+          await saveSettings(
+            currentSettings.copyWith(clearPendingInstallSession: true),
+          );
           _emit(
             state.copyWith(
               stage: UpdateStage.error,
@@ -1882,6 +2085,9 @@ class LanUpdateService {
           clearPendingIfHealthy: false,
         );
         if (!dbHealthy) {
+          await saveSettings(
+            currentSettings.copyWith(clearPendingInstallSession: true),
+          );
           _emit(state.copyWith(clearActiveInstallSession: true));
           break;
         }
@@ -1901,8 +2107,10 @@ class LanUpdateService {
             currentSettings.highestInstalledVersionCode,
             currentInstalled.versionCode,
           ),
+          trustedSigningCertSha256: installedCert,
           lastInstalledAt: now,
           clearPendingVersionCode: true,
+          clearPendingInstallSession: true,
         );
         await saveSettings(updatedSettings);
         _emit(
@@ -1928,9 +2136,13 @@ class LanUpdateService {
           break;
         }
         _cancelInstallTimeoutTimer();
+        await saveSettings(
+          state.settings.copyWith(clearPendingInstallSession: true),
+        );
         final cancelMessage = nativeStatusMessage ?? 'Installation cancelled.';
         final cancelDiagnostic = PackageInstallerStatusMapper.fromNativeStatus(
           nativeStatusCode ?? PackageInstallerStatusMapper.statusFailureAborted,
+          androidSdkInt: androidSdkInt,
           nativeMessage: cancelMessage,
           phase: phase,
           sessionId: sessionId ?? state.activeInstallSessionId,
@@ -1956,8 +2168,12 @@ class LanUpdateService {
           break;
         }
         _cancelInstallTimeoutTimer();
+        await saveSettings(
+          state.settings.copyWith(clearPendingInstallSession: true),
+        );
         final diagnostic = PackageInstallerStatusMapper.fromNativeStatus(
           nativeStatusCode,
+          androidSdkInt: androidSdkInt,
           nativeMessage: nativeStatusMessage,
           phase: phase,
           sessionId: sessionId ?? state.activeInstallSessionId,
@@ -2019,29 +2235,66 @@ class LanUpdateService {
                   .getSingleOrNull();
           if (pending != null) {
             final pendingVersionCode = int.tryParse(pending.value.trim());
+            final currentSettings = await loadSettings();
+            final currentInstalled = await _nativeBridge.getInstalledAppInfo();
             await (_db.delete(
                   _db.appSettings,
                 )..where((s) => s.key.equals(_settingPendingUpdateVersionCode)))
                 .go();
 
-            final currentInstalled = await _nativeBridge.getInstalledAppInfo();
             final versionMatches =
                 pendingVersionCode != null &&
+                pendingVersionCode >
+                    currentSettings.highestInstalledVersionCode &&
                 currentInstalled != null &&
                 currentInstalled.packageId ==
                     UpdatePublicKey.expectedPackageId &&
                 currentInstalled.versionCode == pendingVersionCode;
 
             if (versionMatches) {
+              final installedCert = normalizeSha256(
+                currentInstalled.signingCertSha256,
+              );
+              final expectedCert = normalizeSha256(
+                currentSettings.trustedSigningCertSha256 ??
+                    state.installedInfo?.signingCertSha256 ??
+                    _trustedSigningCertFallback,
+              );
+              if (!_isValidSha256Hex(installedCert) ||
+                  !_isValidSha256Hex(expectedCert) ||
+                  !_constantTimeEquals(installedCert!, expectedCert!)) {
+                const msg =
+                    'Post-update signing certificate is missing or does not match the trusted certificate.';
+                await saveSettings(
+                  currentSettings.copyWith(clearPendingInstallSession: true),
+                );
+                _emit(
+                  state.copyWith(
+                    stage: UpdateStage.error,
+                    errorCode: 'signing_cert_mismatch',
+                    errorMessage: msg,
+                    diagnosticError: _buildUpdateDiagnostic(
+                      code: 'signing_cert_mismatch',
+                      message: msg,
+                      phase: 'post_install_verify',
+                      stateCode: 'postInstallCertMismatch',
+                    ),
+                    clearActiveInstallSession: true,
+                  ),
+                );
+                return false;
+              }
+
               final now = DateTime.now().toUtc();
-              final currentSettings = await loadSettings();
               final updated = currentSettings.copyWith(
                 highestInstalledVersionCode: max(
                   currentSettings.highestInstalledVersionCode,
                   currentInstalled.versionCode,
                 ),
+                trustedSigningCertSha256: installedCert,
                 lastInstalledAt: now,
                 clearPendingVersionCode: true,
+                clearPendingInstallSession: true,
               );
               await saveSettings(updated);
               _emit(
@@ -2051,6 +2304,7 @@ class LanUpdateService {
                   installedInfo: currentInstalled,
                   lastInstalledAt: now,
                   clearError: true,
+                  clearActiveInstallSession: true,
                 ),
               );
             }

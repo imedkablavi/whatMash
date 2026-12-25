@@ -1,4 +1,4 @@
-# WhatMash — Error Catalog & Android PackageInstaller Mapping (`v2.1.2+9`)
+# WhatMash — Error Catalog & Android PackageInstaller Mapping (`v2.1.3+10`)
 
 Every failure in WhatMash separates **operation stage (`stateCode`)**, **semantic application error code (`errorCode`)**, and **native platform status (`nativeStatusCode` / `nativeStatusName` / `nativeStatusMessage`)** inside `AppDiagnosticError` ([diagnostic_error.dart](../lib/core/errors/diagnostic_error.dart)). Raw platform integers such as `8` are never placed into semantic `errorCode`.
 
@@ -15,7 +15,7 @@ Every failure in WhatMash separates **operation stage (`stateCode`)**, **semanti
 | `5` | `STATUS_FAILURE_CONFLICT` | `update_install_conflict` | `critical` | No |
 | `6` | `STATUS_FAILURE_STORAGE` | `update_install_storage_failure` | `recoverable` | Yes |
 | `7` | `STATUS_FAILURE_INCOMPATIBLE` | `update_install_incompatible` | `critical` | No |
-| `8` | `STATUS_FAILURE_TIMEOUT` (API 34+) | `update_install_timeout` | `recoverable` | Yes |
+| `8` | `STATUS_FAILURE_TIMEOUT` (API 34+ only; `STATUS_UNKNOWN_8` on API `< 34`) | `update_install_timeout` (API 34+) / `update_install_failed` (API `< 34`) | `recoverable` | Yes |
 | Other / `null` | `STATUS_UNKNOWN` | `update_install_failed` | `recoverable` | Yes |
 
 ## Canonical Semantic Error Codes (`WhatMashErrorCodes`)

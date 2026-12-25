@@ -265,6 +265,12 @@ class ApkVerificationResult {
   final String? errorMessage;
 }
 
+/// SHA-256 fingerprint of the production WhatMash release signing certificate.
+/// Used ONLY as a legacy fallback when upgrading from versions that did not yet
+/// persist `trustedSigningCertSha256` (e.g., `2.1.0+7`).
+const String kDefaultReleaseSigningCertSha256 =
+    '2ebe242a500eb752a3f88fbe221540a694a1d1508b61d352ad8607f1bb9ccfc7';
+
 class LanUpdateSettings {
   const LanUpdateSettings({
     this.channel = UpdateChannel.disabled,
@@ -284,6 +290,9 @@ class LanUpdateSettings {
     this.highestVerifiedVersionCode = 0,
     this.highestInstalledVersionCode = 0,
     this.pendingVersionCode,
+    this.pendingInstallAttemptId,
+    this.pendingInstallSessionId,
+    this.trustedSigningCertSha256,
     this.lastVerifiedApkSha256,
   });
 
@@ -314,13 +323,40 @@ class LanUpdateSettings {
       return DateTime.tryParse(raw);
     }
 
+    String? parseSha256(dynamic raw) {
+      if (raw is! String) return null;
+      final normalized = raw
+          .replaceAll(':', '')
+          .replaceAll(' ', '')
+          .trim()
+          .toLowerCase();
+      if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(normalized)) return null;
+      return normalized;
+    }
+
     final rawPort = parseInt(json['manualPort'], 8443);
     final rawHighestVerified = parseInt(json['highestVerifiedVersionCode'], 0);
     final rawHighestInstalled = parseInt(
       json['highestInstalledVersionCode'],
       0,
     );
+    final normalizedHighestInstalled = rawHighestInstalled < 0
+        ? 0
+        : rawHighestInstalled;
     final rawPending = parseNullableInt(json['pendingVersionCode']);
+    final normalizedPending =
+        (rawPending != null &&
+            rawPending > 0 &&
+            rawPending > normalizedHighestInstalled)
+        ? rawPending
+        : null;
+    final rawPendingSessionId = parseNullableInt(
+      json['pendingInstallSessionId'],
+    );
+    final normalizedPendingSessionId =
+        (rawPendingSessionId != null && rawPendingSessionId >= 0)
+        ? rawPendingSessionId
+        : null;
 
     return LanUpdateSettings(
       channel: UpdateChannel.fromWire(json['channel']?.toString()),
@@ -335,12 +371,13 @@ class LanUpdateSettings {
       highestVerifiedVersionCode: rawHighestVerified < 0
           ? 0
           : rawHighestVerified,
-      highestInstalledVersionCode: rawHighestInstalled < 0
-          ? 0
-          : rawHighestInstalled,
-      pendingVersionCode: (rawPending != null && rawPending > 0)
-          ? rawPending
-          : null,
+      highestInstalledVersionCode: normalizedHighestInstalled,
+      pendingVersionCode: normalizedPending,
+      pendingInstallAttemptId: parseNullableString(
+        json['pendingInstallAttemptId'],
+      ),
+      pendingInstallSessionId: normalizedPendingSessionId,
+      trustedSigningCertSha256: parseSha256(json['trustedSigningCertSha256']),
       lastVerifiedApkSha256: parseNullableString(json['lastVerifiedApkSha256']),
     );
   }
@@ -366,6 +403,15 @@ class LanUpdateSettings {
   /// VersionCode of an update whose manifest/download is pending installation.
   /// Does not block retrying the same release if download or install fails.
   final int? pendingVersionCode;
+
+  /// Persisted attempt correlation ID for the currently active installer launch.
+  final String? pendingInstallAttemptId;
+
+  /// Persisted Android PackageInstaller session ID for the active launch.
+  final int? pendingInstallSessionId;
+
+  /// Persisted SHA-256 hex digest of the trusted installed app signing certificate.
+  final String? trustedSigningCertSha256;
 
   /// SHA-256 hex digest of the most recently downloaded and verified APK.
   final String? lastVerifiedApkSha256;
@@ -399,6 +445,9 @@ class LanUpdateSettings {
     'highestVerifiedVersionCode': highestVerifiedVersionCode,
     'highestInstalledVersionCode': highestInstalledVersionCode,
     'pendingVersionCode': pendingVersionCode,
+    'pendingInstallAttemptId': pendingInstallAttemptId,
+    'pendingInstallSessionId': pendingInstallSessionId,
+    'trustedSigningCertSha256': trustedSigningCertSha256,
     'lastVerifiedApkSha256': lastVerifiedApkSha256,
   };
 
@@ -420,6 +469,11 @@ class LanUpdateSettings {
     int? highestInstalledVersionCode,
     int? pendingVersionCode,
     bool clearPendingVersionCode = false,
+    String? pendingInstallAttemptId,
+    int? pendingInstallSessionId,
+    bool clearPendingInstallSession = false,
+    String? trustedSigningCertSha256,
+    bool clearTrustedSigningCertSha256 = false,
     String? lastVerifiedApkSha256,
     bool clearLastVerifiedApkSha256 = false,
   }) {
@@ -448,6 +502,17 @@ class LanUpdateSettings {
       pendingVersionCode: clearPendingVersionCode
           ? null
           : (pendingVersionCode ?? this.pendingVersionCode),
+      pendingInstallAttemptId:
+          (clearPendingVersionCode || clearPendingInstallSession)
+          ? null
+          : (pendingInstallAttemptId ?? this.pendingInstallAttemptId),
+      pendingInstallSessionId:
+          (clearPendingVersionCode || clearPendingInstallSession)
+          ? null
+          : (pendingInstallSessionId ?? this.pendingInstallSessionId),
+      trustedSigningCertSha256: clearTrustedSigningCertSha256
+          ? null
+          : (trustedSigningCertSha256 ?? this.trustedSigningCertSha256),
       lastVerifiedApkSha256: clearLastVerifiedApkSha256
           ? null
           : (lastVerifiedApkSha256 ?? this.lastVerifiedApkSha256),

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.3+10 — 2026-12-25
+### Fixed (Forward-Only LAN Update Recovery & Replay Protection)
+- **Forward-Only Rescue Release (`2.1.3+10`):** Recovers devices on `2.1.0+7` that prematurely persisted legacy `lan_update_highest_verified_version_code = 9` (causing `Version replay/rollback rejected: 9 <= 9`) without clearing app data or weakening rollback protection.
+- **Strict Installed vs. Pending State (`update_models.dart`, `manifest_verifier.dart`, `lan_update_service.dart`):**
+  - `highestInstalledVersionCode` advances **only** after verified `install_success` (or verified cold-restart DB check) confirms package ID, exact expected `versionCode`, trusted signing certificate, and healthy SQLite DB.
+  - Pending exception (`authorizedPendingVersionCode`) only bypasses `legacyHighestVerifiedVersionCode` for the exact pending version strictly above the effective installed high-water mark — never bypassing `highestInstalledVersionCode`.
+  - Persisted `pendingInstallAttemptId`, `pendingInstallSessionId`, and `trustedSigningCertSha256` across process restarts (with legacy fallback to production cert `2ebe242a500eb752a3f88fbe221540a694a1d1508b61d352ad8607f1bb9ccfc7` for `2.1.0+7` upgrades).
+- **Fail-Closed Verification & Session Correlation (`lan_update_service.dart`):** Rejects missing/blank `packageId`, `versionCode`, `signingCertSha256`, `trustedSigningCertSha256`, `sessionId`, `attemptId`, and `expectedVersionCode`; guards `prepareAndInstallUpdate()` against concurrent double-taps; watchdog timer no longer forges native status `8`.
+- **Android API-Level Compatibility Guard (`ApkInstallerManager.kt`, `UpdateInstallResultReceiver.kt`, `diagnostic_error.dart`):** Removed `STATUS_FAILURE_TIMEOUT_FALLBACK = 8`; added `mapNativeStatusForApi(status, sdkInt)` and `androidSdkInt` propagation so status `8` is classified as `STATUS_FAILURE_TIMEOUT` only on Android 14+ (API 34+), and `STATUS_UNKNOWN_8` / `update_install_failed` on older API levels.
+- **LAN Publisher `--host` Flag (`scripts/build-and-publish-lan.sh`):** Added optional explicit `--host <ip>` override while preserving all key-continuity checks.
+- **Tests:** Added `test/lan_update_replay_recovery_test.dart` and updated retry/verifier/migration tests (`372 passed, 1 skipped, 0 failed`).
+
 ## 2.1.2+9 — 2026-12-25
 ### Fixed & Hardened (Final Comprehensive QA & Red-Team Review)
 - **Android PackageInstaller Status Mapping (Code `8` = `STATUS_FAILURE_TIMEOUT`):** Replaced raw boolean launch results and numeric `"8"` error codes with typed `ApkInstallLaunchResult`, canonical app-sandbox checks, per-session `PendingIntent` correlation, `UPSIDE_DOWN_CAKE` SDK-guarded `PackageInstaller.STATUS_*` mapping, bounded FIFO event buffering in `MainActivity.kt` (cleared on `cleanUpFlutterEngine`), fail-closed `_isStaleInstallEvent()`, bounded installer timeout timer, and `DiagnosticErrorCard`.
