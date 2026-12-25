@@ -42,9 +42,14 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
   bool _loading = true;
   bool _saving = false;
   bool _syncingFields = false;
+  bool _invalidInitialSourceAccount = false;
   List<AccountWithBalance> _accounts = const [];
 
   bool get _isEditing => widget.transferId != null;
+
+  List<AccountWithBalance> get _selectableAccounts => _isEditing
+      ? _accounts
+      : _accounts.where((a) => !a.account.isArchived).toList();
 
   @override
   void initState() {
@@ -83,17 +88,30 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
           minute: existing.date.minute,
         );
       }
-    } else if (accounts.isNotEmpty) {
-      if (widget.initialSourceAccountId != null &&
-          accounts.any((a) => a.account.id == widget.initialSourceAccountId)) {
-        _sourceAccountId = widget.initialSourceAccountId;
+    } else {
+      if (widget.initialSourceAccountId != null) {
+        final match = accounts
+            .where(
+              (a) =>
+                  a.account.id == widget.initialSourceAccountId &&
+                  !a.account.isArchived,
+            )
+            .firstOrNull;
+        if (match != null) {
+          _sourceAccountId = match.account.id;
+          _invalidInitialSourceAccount = false;
+        } else {
+          // Never silently override a stale/invalid source account with another.
+          _sourceAccountId = null;
+          _invalidInitialSourceAccount = true;
+        }
       } else {
-        _sourceAccountId = accounts.first.account.id;
+        // Require explicit source account selection.
+        _sourceAccountId = null;
+        _invalidInitialSourceAccount = false;
       }
-      final other = accounts
-          .where((a) => a.account.id != _sourceAccountId)
-          .firstOrNull;
-      _destAccountId = other?.account.id;
+      // Require explicit destination account selection.
+      _destAccountId = null;
     }
 
     if (!mounted) return;
@@ -119,6 +137,45 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
 
   AccountWithBalance? get _destAccount =>
       _accounts.where((a) => a.account.id == _destAccountId).firstOrNull;
+
+  String _accountOptionLabel(AccountWithBalance a) {
+    final masked = a.account.maskedAccountNumber?.trim();
+    final parts = <String>[
+      a.bank.name,
+      a.account.name,
+      if (masked != null && masked.isNotEmpty) masked,
+    ];
+    return '${parts.join(' • ')} (${MoneyFormatter.format(a.currentBalanceMinor, a.currency)})';
+  }
+
+  String? _validateAmountText(String? raw, AppLocalizations l10n) {
+    final text = raw ?? '';
+    if (text.trim().isEmpty) {
+      return l10n.tr('invalidAmount');
+    }
+    final minor = MoneyFormatter.parseToMinor(text);
+    if (minor == null) {
+      return l10n.tr('invalidOrAmbiguousAmount');
+    }
+    if (minor <= 0) {
+      return l10n.tr('invalidAmount');
+    }
+    return null;
+  }
+
+  bool _isValidSelectedAccount(AccountWithBalance acc, int? expectedId) {
+    CurrencyCode? resolvedCurrency;
+    try {
+      resolvedCurrency = CurrencyCode.fromCode(acc.account.currency);
+    } catch (_) {
+      resolvedCurrency = null;
+    }
+    return acc.account.id == expectedId &&
+        acc.bank.id == acc.account.bankId &&
+        !acc.account.isArchived &&
+        resolvedCurrency != null &&
+        acc.currency == resolvedCurrency;
+  }
 
   bool get _isCrossCurrency {
     final s = _sourceAccount;
@@ -188,6 +245,20 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
       ).showSnackBar(SnackBar(content: Text(l10n.tr('selectAccount'))));
       return;
     }
+    if (!_isValidSelectedAccount(src, _sourceAccountId) ||
+        !_isValidSelectedAccount(dst, _destAccountId)) {
+      final hasArchived = src.account.isArchived || dst.account.isArchived;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            hasArchived
+                ? l10n.tr('accountArchivedError')
+                : l10n.tr('currencyMismatch'),
+          ),
+        ),
+      );
+      return;
+    }
     if (src.account.id == dst.account.id) {
       ScaffoldMessenger.of(
         context,
@@ -195,11 +266,12 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
       return;
     }
 
+    final srcAmountError = _validateAmountText(_sourceAmountCtrl.text, l10n);
     final srcMinor = MoneyFormatter.parseToMinor(_sourceAmountCtrl.text);
-    if (srcMinor == null || srcMinor <= 0) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(l10n.tr('invalidAmount'))));
+    if (srcAmountError != null || srcMinor == null || srcMinor <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(srcAmountError ?? l10n.tr('invalidAmount'))),
+      );
       return;
     }
 
@@ -207,8 +279,15 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
     double? rate = 1.0;
 
     if (_isCrossCurrency) {
+      final dstAmountError = _validateAmountText(_destAmountCtrl.text, l10n);
       final parsedDst = MoneyFormatter.parseToMinor(_destAmountCtrl.text);
       final parsedRate = _parseRate(_rateCtrl.text);
+      if (dstAmountError != null && parsedDst == null) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(dstAmountError)));
+        return;
+      }
       if (parsedDst == null || parsedDst <= 0 || parsedRate == null) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(l10n.tr('exchangeRateRequired'))),
@@ -304,6 +383,7 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
     final transferColor = WhatMashColors.transferFor(b);
     final df = intl.DateFormat('dd/MM/yyyy');
 
+    final selectableAccounts = _selectableAccounts;
     final src = _sourceAccount;
     final dst = _destAccount;
 
@@ -324,11 +404,13 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : _accounts.length < 2
+          : selectableAccounts.length < 2
           ? EmptyStateView(
               icon: Icons.swap_horiz_rounded,
               title: l10n.tr('sameAccountError'),
-              subtitle: l10n.tr('noAccountsYet'),
+              subtitle: _invalidInitialSourceAccount
+                  ? l10n.tr('transferSourceAccountNotFoundWarning')
+                  : l10n.tr('noAccountsYet'),
               actionLabel: l10n.tr('addAccount'),
               onAction: () => context.push('/accounts/new'),
             )
@@ -337,6 +419,42 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
               child: ListView(
                 padding: const EdgeInsets.all(16),
                 children: [
+                  if (_invalidInitialSourceAccount) ...[
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: WhatMashColors.debtFor(
+                          b,
+                        ).withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(14),
+                        border: Border.all(
+                          color: WhatMashColors.debtFor(
+                            b,
+                          ).withValues(alpha: 0.4),
+                        ),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            Icons.warning_amber_rounded,
+                            color: WhatMashColors.debtFor(b),
+                            size: 20,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              l10n.tr('transferSourceAccountNotFoundWarning'),
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                  ],
                   Container(
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
@@ -369,16 +487,18 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
                   DropdownButtonFormField<int>(
                     key: ValueKey('src_$_sourceAccountId'),
                     initialValue: _sourceAccountId,
+                    isExpanded: true,
+                    hint: Text(l10n.tr('selectSourceAccount')),
                     decoration: InputDecoration(
                       labelText: l10n.tr('sourceAccount'),
                       prefixIcon: const Icon(Icons.output_rounded),
                     ),
                     items: [
-                      for (final a in _accounts)
+                      for (final a in selectableAccounts)
                         DropdownMenuItem<int>(
                           value: a.account.id,
                           child: Text(
-                            '${a.bank.name} • ${a.account.name} (${MoneyFormatter.format(a.currentBalanceMinor, a.currency)})',
+                            _accountOptionLabel(a),
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
@@ -386,26 +506,29 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
                     onChanged: (v) {
                       setState(() {
                         _sourceAccountId = v;
+                        if (v != null) _invalidInitialSourceAccount = false;
                       });
                       _recalcDestFromRate();
                     },
                     validator: (v) =>
-                        v == null ? l10n.tr('requiredField') : null,
+                        v == null ? l10n.tr('selectSourceAccount') : null,
                   ),
                   const SizedBox(height: 12),
                   DropdownButtonFormField<int>(
                     key: ValueKey('dst_$_destAccountId'),
                     initialValue: _destAccountId,
+                    isExpanded: true,
+                    hint: Text(l10n.tr('selectAccount')),
                     decoration: InputDecoration(
                       labelText: l10n.tr('destinationAccount'),
                       prefixIcon: const Icon(Icons.input_rounded),
                     ),
                     items: [
-                      for (final a in _accounts)
+                      for (final a in selectableAccounts)
                         DropdownMenuItem<int>(
                           value: a.account.id,
                           child: Text(
-                            '${a.bank.name} • ${a.account.name} (${MoneyFormatter.format(a.currentBalanceMinor, a.currency)})',
+                            _accountOptionLabel(a),
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
@@ -417,7 +540,7 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
                       _recalcDestFromRate();
                     },
                     validator: (v) {
-                      if (v == null) return l10n.tr('requiredField');
+                      if (v == null) return l10n.tr('selectAccount');
                       if (v == _sourceAccountId) {
                         return l10n.tr('sameAccountError');
                       }
@@ -436,13 +559,7 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
                       suffixText: src?.account.currency ?? '',
                       prefixIcon: const Icon(Icons.payments_outlined),
                     ),
-                    validator: (v) {
-                      final m = MoneyFormatter.parseToMinor(v ?? '');
-                      if (m == null || m <= 0) {
-                        return l10n.tr('invalidAmount');
-                      }
-                      return null;
-                    },
+                    validator: (v) => _validateAmountText(v, l10n),
                   ),
                   if (_isCrossCurrency && src != null && dst != null) ...[
                     const SizedBox(height: 14),
@@ -496,11 +613,7 @@ class _TransferFormScreenState extends ConsumerState<TransferFormScreen> {
                       ),
                       validator: (v) {
                         if (!_isCrossCurrency) return null;
-                        final m = MoneyFormatter.parseToMinor(v ?? '');
-                        if (m == null || m <= 0) {
-                          return l10n.tr('invalidAmount');
-                        }
-                        return null;
+                        return _validateAmountText(v, l10n);
                       },
                     ),
                   ],

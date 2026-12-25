@@ -907,6 +907,13 @@ class AppLocalizations {
     'statementFileTooLarge':
         'تجاوز الملف الحد الأقصى المسموح به (20 ميجابايت).',
     'statementFileUnavailable': 'تعذر قراءة الملف المحدد أو مساره غير متاح.',
+    'transactionAccountNotFoundWarning':
+        'الحساب المحدد مسبقاً غير موجود أو تم أرشفته. يرجى اختيار حساب نشط يدوياً قبل الحفظ.',
+    'transferSourceAccountNotFoundWarning':
+        'حساب المصدر المحدد مسبقاً غير موجود أو تم أرشفته. يرجى اختيار حساب مصدر نشط يدوياً.',
+    'invalidOrAmbiguousAmount':
+        'تنسيق المبلغ غير صالح أو غير واضح. تحقق من الفواصل العشرية والحد الأقصى لخانتين عشريتين.',
+    'accountArchivedError': 'لا يمكن استخدام حساب مؤرشف. يرجى اختيار حساب نشط.',
   };
 
   static const Map<String, String> _tr = {
@@ -1787,6 +1794,14 @@ class AppLocalizations {
         'Dosya izin verilen maksimum boyutu (20 MB) aşıyor.',
     'statementFileUnavailable':
         'Seçilen dosya okunamadı veya yolu kullanılamıyor.',
+    'transactionAccountNotFoundWarning':
+        'Önceden seçilen hesap bulunamadı veya arşivlenmiş. Lütfen kaydetmeden önce aktif bir hesap seçin.',
+    'transferSourceAccountNotFoundWarning':
+        'Önceden seçilen kaynak hesap bulunamadı veya arşivlenmiş. Lütfen aktif bir kaynak hesap seçin.',
+    'invalidOrAmbiguousAmount':
+        'Geçersiz veya belirsiz tutar biçimi. Ondalık ayırıcıları ve en fazla iki ondalık basamağı kontrol edin.',
+    'accountArchivedError':
+        'Arşivlenmiş bir hesap kullanılamaz. Lütfen aktif bir hesap seçin.',
   };
 }
 

@@ -6,6 +6,8 @@ import '../core/currency.dart';
 import '../core/errors/app_exception.dart';
 import '../data/database/app_database.dart';
 
+DateTime _toLocal(DateTime d) => d.isUtc ? d.toLocal() : d;
+
 /// Immutable balance snapshot for a single account computed in exact integer
 /// minor units by [BalanceService].
 class AccountBalanceSnapshot {
@@ -20,6 +22,8 @@ class AccountBalanceSnapshot {
     required this.lastStatementBalanceMinor,
     required this.lastStatementBalanceDate,
     required this.preAnchorMovementCount,
+    this.futureScheduledDeltaMinor = 0,
+    this.futureScheduledMovementCount = 0,
   });
 
   final Account account;
@@ -32,6 +36,13 @@ class AccountBalanceSnapshot {
   final int? lastStatementBalanceMinor;
   final DateTime? lastStatementBalanceDate;
   final int preAnchorMovementCount;
+  final int futureScheduledDeltaMinor;
+  final int futureScheduledMovementCount;
+
+  /// Projected balance including posted movements and future-scheduled
+  /// (post-cutoff) movements, in exact integer minor units.
+  int get projectedBalanceMinor =>
+      currentBalanceMinor + futureScheduledDeltaMinor;
 
   /// Difference between computed ledger balance and last imported statement
   /// balance, or `null` if no statement balance has been recorded yet.
@@ -49,21 +60,29 @@ class AccountBalanceSnapshot {
 /// Centralized single source of truth for all WhatMash account balances.
 ///
 /// Balance rules (exact integer minor units, TRY & USD strictly separated):
-/// 1. Transactions with `isVoided == true` are excluded.
-/// 2. If `account.openingBalanceDate != null`, anchor at local start-of-day
-///    `DateTime(d.year, d.month, d.day)`. Only movements on or after that
-///    timestamp (`!date.isBefore(anchorStart)`) contribute to
-///    `postedDeltaMinor`. Earlier non-voided movements are preserved in history
-///    and counted in `preAnchorMovementCount`.
-/// 3. If `account.openingBalanceDate == null`, all non-voided transactions and
-///    transfers are included.
-/// 4. `currentBalanceMinor = account.openingBalanceMinor + postedDeltaMinor`.
+/// 1. All date comparisons normalize UTC timestamps to local time first via
+///    `_toLocal`.
+/// 2. Transactions with `isVoided == true` are excluded completely.
+/// 3. If `account.openingBalanceDate != null`, anchor at local start-of-day
+///    `DateTime(local.year, local.month, local.day)`. Movements strictly before
+///    `anchorStart` are preserved in history and counted in
+///    `preAnchorMovementCount`, excluded from both `postedDeltaMinor` and
+///    `futureScheduledDeltaMinor`.
+/// 4. Movements strictly after local end-of-day of `asOf ?? DateTime.now()`
+///    (`DateTime(y, m, d, 23, 59, 59, 999)`) are tracked separately in
+///    `futureScheduledDeltaMinor` and `futureScheduledMovementCount` and do not
+///    affect `currentBalanceMinor`.
+/// 5. `currentBalanceMinor = account.openingBalanceMinor + postedDeltaMinor`.
+/// 6. `projectedBalanceMinor = currentBalanceMinor + futureScheduledDeltaMinor`.
 class BalanceService {
   BalanceService(this._db);
 
   final AppDatabase _db;
 
-  Future<AccountBalanceSnapshot> computeAccountSnapshot(int accountId) async {
+  Future<AccountBalanceSnapshot> computeAccountSnapshot(
+    int accountId, {
+    DateTime? asOf,
+  }) async {
     final account = await (_db.select(
       _db.accounts,
     )..where((a) => a.id.equals(accountId))).getSingleOrNull();
@@ -90,17 +109,30 @@ class BalanceService {
             ))
             .get();
 
+    final refNow = _toLocal(asOf ?? DateTime.now());
+    final endOfAsOf = DateTime(
+      refNow.year,
+      refNow.month,
+      refNow.day,
+      23,
+      59,
+      59,
+      999,
+    );
+
     return _computeSingleSnapshot(
       account: account,
       bank: bank,
       transactions: transactions,
       transfers: transfers,
+      endOfAsOf: endOfAsOf,
     );
   }
 
   Future<List<AccountBalanceSnapshot>> computeAllSnapshots({
     bool activeOnly = false,
     bool excludeArchived = false,
+    DateTime? asOf,
   }) async {
     final banks = await _db.select(_db.banks).get();
     final accounts = await _db.select(_db.accounts).get();
@@ -114,12 +146,14 @@ class BalanceService {
       transfers: transfers,
       activeOnly: activeOnly,
       excludeArchived: excludeArchived,
+      asOf: asOf,
     );
   }
 
   Stream<List<AccountBalanceSnapshot>> watchAllSnapshots({
     bool activeOnly = false,
     bool excludeArchived = false,
+    DateTime? asOf,
   }) {
     late final StreamController<List<AccountBalanceSnapshot>> controller;
     List<Bank>? banks;
@@ -145,6 +179,7 @@ class BalanceService {
           transfers: transfers!,
           activeOnly: activeOnly,
           excludeArchived: excludeArchived,
+          asOf: asOf,
         ),
       );
     }
@@ -192,8 +227,12 @@ class BalanceService {
     int? accountId,
     CurrencyCode? currency,
     bool activeOnly = true,
+    DateTime? asOf,
   }) async {
-    final snapshots = await computeAllSnapshots(activeOnly: activeOnly);
+    final snapshots = await computeAllSnapshots(
+      activeOnly: activeOnly,
+      asOf: asOf,
+    );
     var totals = const CurrencyTotals();
 
     for (final snapshot in snapshots) {
@@ -217,7 +256,19 @@ class BalanceService {
     required List<Transfer> transfers,
     required bool activeOnly,
     required bool excludeArchived,
+    DateTime? asOf,
   }) {
+    final refNow = _toLocal(asOf ?? DateTime.now());
+    final endOfAsOf = DateTime(
+      refNow.year,
+      refNow.month,
+      refNow.day,
+      23,
+      59,
+      59,
+      999,
+    );
+
     final bankMap = {for (final b in banks) b.id: b};
 
     final txsByAccount = <int, List<Transaction>>{};
@@ -251,6 +302,7 @@ class BalanceService {
           bank: bank,
           transactions: txsByAccount[account.id] ?? const [],
           transfers: transfersByAccount[account.id] ?? const [],
+          endOfAsOf: endOfAsOf,
         ),
       );
     }
@@ -276,42 +328,61 @@ class BalanceService {
     required Bank bank,
     required List<Transaction> transactions,
     required List<Transfer> transfers,
+    required DateTime endOfAsOf,
   }) {
     final rawAnchor = account.openingBalanceDate;
-    final anchorStart = rawAnchor != null
-        ? DateTime(rawAnchor.year, rawAnchor.month, rawAnchor.day)
+    final localAnchor = rawAnchor != null ? _toLocal(rawAnchor) : null;
+    final anchorStart = localAnchor != null
+        ? DateTime(localAnchor.year, localAnchor.month, localAnchor.day)
         : null;
 
     var postedDelta = 0;
     var preAnchorCount = 0;
+    var futureScheduledDelta = 0;
+    var futureScheduledCount = 0;
 
     for (final tx in transactions) {
       if (tx.accountId != account.id) continue;
       if (tx.isVoided) continue;
 
-      if (anchorStart != null && tx.date.isBefore(anchorStart)) {
+      final localDate = _toLocal(tx.date);
+      if (anchorStart != null && localDate.isBefore(anchorStart)) {
         preAnchorCount++;
         continue;
       }
 
-      postedDelta += switch (tx.type) {
+      final delta = switch (tx.type) {
         'income' || 'debt_collection' => tx.amountMinor,
         'expense' || 'debt_repayment' => -tx.amountMinor,
         _ => 0,
       };
+
+      if (localDate.isAfter(endOfAsOf)) {
+        futureScheduledDelta += delta;
+        futureScheduledCount++;
+      } else {
+        postedDelta += delta;
+      }
     }
 
     for (final tr in transfers) {
+      final localDate = _toLocal(tr.date);
       if (tr.sourceAccountId == account.id) {
-        if (anchorStart != null && tr.date.isBefore(anchorStart)) {
+        if (anchorStart != null && localDate.isBefore(anchorStart)) {
           preAnchorCount++;
+        } else if (localDate.isAfter(endOfAsOf)) {
+          futureScheduledDelta -= tr.sourceAmountMinor;
+          futureScheduledCount++;
         } else {
           postedDelta -= tr.sourceAmountMinor;
         }
       }
       if (tr.destinationAccountId == account.id) {
-        if (anchorStart != null && tr.date.isBefore(anchorStart)) {
+        if (anchorStart != null && localDate.isBefore(anchorStart)) {
           preAnchorCount++;
+        } else if (localDate.isAfter(endOfAsOf)) {
+          futureScheduledDelta += tr.destinationAmountMinor;
+          futureScheduledCount++;
         } else {
           postedDelta += tr.destinationAmountMinor;
         }
@@ -329,6 +400,8 @@ class BalanceService {
       lastStatementBalanceMinor: account.lastStatementBalanceMinor,
       lastStatementBalanceDate: account.lastStatementBalanceDate,
       preAnchorMovementCount: preAnchorCount,
+      futureScheduledDeltaMinor: futureScheduledDelta,
+      futureScheduledMovementCount: futureScheduledCount,
     );
   }
 }

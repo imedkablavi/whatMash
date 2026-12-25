@@ -122,6 +122,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     for (final entry in filteredFeed) {
       if (entry.isTransfer) continue;
       final tx = entry.transaction!;
+      if (tx.isVoided) continue;
       final curr = CurrencyCode.fromCode(tx.currency);
       if (tx.type == 'income') {
         periodIncome = periodIncome.add(curr, tx.amountMinor);
@@ -290,7 +291,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             const SizedBox(height: 18),
             SectionHeader(title: l10n.tr('quickActions')),
             const SizedBox(height: 8),
-            _QuickActionsGrid(),
+            _QuickActionsGrid(selectedAccountId: filter.accountId),
             const SizedBox(height: 16),
             SectionHeader(title: l10n.tr('toolsAndPlanning')),
             const SizedBox(height: 8),
@@ -447,6 +448,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     for (final entry in feed) {
       if (entry.isTransfer) continue;
       final tx = entry.transaction!;
+      if (tx.isVoided) continue;
       if (tx.currency != currency.code) continue;
       if (filter.accountId != null && tx.accountId != filter.accountId) {
         continue;
@@ -882,30 +884,43 @@ class _PeriodSummaryCard extends StatelessWidget {
 }
 
 class _QuickActionsGrid extends StatelessWidget {
+  const _QuickActionsGrid({this.selectedAccountId});
+
+  final int? selectedAccountId;
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context);
     final b = Theme.of(context).brightness;
     final primary = Theme.of(context).colorScheme.primary;
+    final incomeRoute = selectedAccountId != null
+        ? '/transactions/new?type=income&accountId=$selectedAccountId'
+        : '/transactions/new?type=income';
+    final expenseRoute = selectedAccountId != null
+        ? '/transactions/new?type=expense&accountId=$selectedAccountId'
+        : '/transactions/new?type=expense';
+    final transferRoute = selectedAccountId != null
+        ? '/transactions/transfer?sourceAccountId=$selectedAccountId'
+        : '/transactions/transfer';
 
     final actions = [
       (
         icon: Icons.south_west_rounded,
         label: l10n.tr('addIncome'),
         color: WhatMashColors.incomeFor(b),
-        onTap: () => context.push('/transactions/new?type=income'),
+        onTap: () => context.push(incomeRoute),
       ),
       (
         icon: Icons.north_east_rounded,
         label: l10n.tr('addExpense'),
         color: WhatMashColors.expenseFor(b),
-        onTap: () => context.push('/transactions/new?type=expense'),
+        onTap: () => context.push(expenseRoute),
       ),
       (
         icon: Icons.swap_horiz_rounded,
         label: l10n.tr('transferMoney'),
         color: WhatMashColors.transferFor(b),
-        onTap: () => context.push('/transactions/transfer'),
+        onTap: () => context.push(transferRoute),
       ),
       (
         icon: Icons.handshake_outlined,

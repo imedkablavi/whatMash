@@ -51,10 +51,15 @@ class _TransactionFormScreenState extends ConsumerState<TransactionFormScreen> {
 
   bool _loading = true;
   bool _saving = false;
+  bool _invalidInitialAccount = false;
   List<AccountWithBalance> _accounts = const [];
   List<Category> _categories = const [];
 
   bool get _isEditing => widget.transactionId != null;
+
+  List<AccountWithBalance> get _selectableAccounts => _isEditing
+      ? _accounts
+      : _accounts.where((a) => !a.account.isArchived).toList();
 
   @override
   void initState() {
@@ -95,16 +100,26 @@ class _TransactionFormScreenState extends ConsumerState<TransactionFormScreen> {
         );
       }
     } else {
-      if (widget.initialAccountId != null &&
-          accounts.any((a) => a.account.id == widget.initialAccountId)) {
-        _accountId = widget.initialAccountId;
-      } else {
-        final firstActive = accounts
-            .where((a) => a.account.isActive && a.bank.isActive)
+      if (widget.initialAccountId != null) {
+        final match = accounts
+            .where(
+              (a) =>
+                  a.account.id == widget.initialAccountId &&
+                  !a.account.isArchived,
+            )
             .firstOrNull;
-        _accountId =
-            firstActive?.account.id ??
-            (accounts.isNotEmpty ? accounts.first.account.id : null);
+        if (match != null) {
+          _accountId = match.account.id;
+          _invalidInitialAccount = false;
+        } else {
+          // Never silently fall back to another account on stale/invalid ID.
+          _accountId = null;
+          _invalidInitialAccount = true;
+        }
+      } else {
+        // Require explicit account choice rather than silently picking one.
+        _accountId = null;
+        _invalidInitialAccount = false;
       }
     }
 
@@ -127,6 +142,31 @@ class _TransactionFormScreenState extends ConsumerState<TransactionFormScreen> {
 
   AccountWithBalance? get _selectedAccount =>
       _accounts.where((a) => a.account.id == _accountId).firstOrNull;
+
+  String _accountOptionLabel(AccountWithBalance a) {
+    final masked = a.account.maskedAccountNumber?.trim();
+    final parts = <String>[
+      a.bank.name,
+      a.account.name,
+      if (masked != null && masked.isNotEmpty) masked,
+    ];
+    return parts.join(' • ');
+  }
+
+  String? _validateAmountText(String? raw, AppLocalizations l10n) {
+    final text = raw ?? '';
+    if (text.trim().isEmpty) {
+      return l10n.tr('invalidAmount');
+    }
+    final minor = MoneyFormatter.parseToMinor(text);
+    if (minor == null) {
+      return l10n.tr('invalidOrAmbiguousAmount');
+    }
+    if (minor <= 0) {
+      return l10n.tr('invalidAmount');
+    }
+    return null;
+  }
 
   Future<void> _pickDate() async {
     final picked = await showDatePicker(
@@ -158,11 +198,35 @@ class _TransactionFormScreenState extends ConsumerState<TransactionFormScreen> {
       return;
     }
 
+    CurrencyCode? resolvedCurrency;
+    try {
+      resolvedCurrency = CurrencyCode.fromCode(acc.account.currency);
+    } catch (_) {
+      resolvedCurrency = null;
+    }
+    if (acc.account.id != _accountId ||
+        acc.bank.id != acc.account.bankId ||
+        acc.account.isArchived ||
+        resolvedCurrency == null ||
+        acc.currency != resolvedCurrency) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            acc.account.isArchived
+                ? l10n.tr('accountArchivedError')
+                : l10n.tr('currencyMismatch'),
+          ),
+        ),
+      );
+      return;
+    }
+
+    final amountError = _validateAmountText(_amountCtrl.text, l10n);
     final amountMinor = MoneyFormatter.parseToMinor(_amountCtrl.text);
-    if (amountMinor == null || amountMinor <= 0) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(l10n.tr('invalidAmount'))));
+    if (amountError != null || amountMinor == null || amountMinor <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(amountError ?? l10n.tr('invalidAmount'))),
+      );
       return;
     }
 
@@ -312,6 +376,7 @@ class _TransactionFormScreenState extends ConsumerState<TransactionFormScreen> {
     final filteredCategories = _categories
         .where((c) => c.kind == _type)
         .toList();
+    final selectableAccounts = _selectableAccounts;
     final selectedAcc = _selectedAccount;
     final accentColor = _type == 'income'
         ? WhatMashColors.incomeFor(b)
@@ -340,10 +405,13 @@ class _TransactionFormScreenState extends ConsumerState<TransactionFormScreen> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : _accounts.isEmpty
+          : selectableAccounts.isEmpty
           ? EmptyStateView(
               icon: Icons.account_balance_wallet_outlined,
               title: l10n.tr('noAccountsYet'),
+              subtitle: _invalidInitialAccount
+                  ? l10n.tr('transactionAccountNotFoundWarning')
+                  : null,
               actionLabel: l10n.tr('addBank'),
               onAction: () => context.push('/accounts/bank/new'),
             )
@@ -352,6 +420,43 @@ class _TransactionFormScreenState extends ConsumerState<TransactionFormScreen> {
               child: ListView(
                 padding: const EdgeInsets.all(16),
                 children: [
+                  if (_invalidInitialAccount) ...[
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsetsDirectional.all(12),
+                      decoration: BoxDecoration(
+                        color: WhatMashColors.debtFor(
+                          b,
+                        ).withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: WhatMashColors.debtFor(
+                            b,
+                          ).withValues(alpha: 0.4),
+                        ),
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(
+                            Icons.warning_amber_rounded,
+                            size: 20,
+                            color: WhatMashColors.debtFor(b),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              l10n.tr('transactionAccountNotFoundWarning'),
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                  ],
                   if (_isEditing && _isVoided) ...[
                     Container(
                       width: double.infinity,
@@ -469,18 +574,14 @@ class _TransactionFormScreenState extends ConsumerState<TransactionFormScreen> {
                         color: accentColor,
                       ),
                     ),
-                    validator: (v) {
-                      final m = MoneyFormatter.parseToMinor(v ?? '');
-                      if (m == null || m <= 0) {
-                        return l10n.tr('invalidAmount');
-                      }
-                      return null;
-                    },
+                    validator: (v) => _validateAmountText(v, l10n),
                   ),
                   const SizedBox(height: 14),
                   DropdownButtonFormField<int>(
                     key: ValueKey(_accountId),
                     initialValue: _accountId,
+                    isExpanded: true,
+                    hint: Text(l10n.tr('selectAccount')),
                     decoration: InputDecoration(
                       labelText: l10n.tr('account'),
                       prefixIcon: const Icon(
@@ -488,14 +589,14 @@ class _TransactionFormScreenState extends ConsumerState<TransactionFormScreen> {
                       ),
                     ),
                     items: [
-                      for (final a in _accounts)
+                      for (final a in selectableAccounts)
                         DropdownMenuItem<int>(
                           value: a.account.id,
                           child: Row(
                             children: [
                               Expanded(
                                 child: Text(
-                                  '${a.bank.name} • ${a.account.name}',
+                                  _accountOptionLabel(a),
                                   overflow: TextOverflow.ellipsis,
                                 ),
                               ),
@@ -522,28 +623,123 @@ class _TransactionFormScreenState extends ConsumerState<TransactionFormScreen> {
                           ),
                         ),
                     ],
-                    onChanged: (v) => setState(() => _accountId = v),
+                    onChanged: (v) => setState(() {
+                      _accountId = v;
+                      if (v != null) _invalidInitialAccount = false;
+                    }),
                     validator: (v) =>
-                        v == null ? l10n.tr('requiredField') : null,
+                        v == null ? l10n.tr('selectAccount') : null,
                   ),
                   if (selectedAcc != null) ...[
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        Text(
-                          '${l10n.tr('currentBalance')}: ',
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            color: theme.colorScheme.onSurfaceVariant,
-                          ),
+                    const SizedBox(height: 10),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsetsDirectional.all(12),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.surfaceContainerHighest
+                            .withValues(alpha: 0.45),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: accentColor.withValues(alpha: 0.35),
                         ),
-                        MoneyText(
-                          amountMinor: selectedAcc.currentBalanceMinor,
-                          currency: selectedAcc.currency,
-                          style: theme.textTheme.bodySmall?.copyWith(
-                            fontWeight: FontWeight.w700,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                Icons.account_balance_rounded,
+                                size: 18,
+                                color: accentColor,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  selectedAcc.bank.name,
+                                  style: theme.textTheme.labelLarge?.copyWith(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: theme.colorScheme.primaryContainer
+                                      .withValues(alpha: 0.8),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  selectedAcc.currency.code,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                        ),
-                      ],
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 12,
+                            runSpacing: 4,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              Text(
+                                '${l10n.tr('account')}: ${selectedAcc.account.name}',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              if (selectedAcc.account.maskedAccountNumber
+                                      ?.trim()
+                                      .isNotEmpty ??
+                                  false)
+                                Directionality(
+                                  textDirection: TextDirection.ltr,
+                                  child: Text(
+                                    selectedAcc.account.maskedAccountNumber!
+                                        .trim(),
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: theme.colorScheme.onSurfaceVariant,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              Text(
+                                '${l10n.tr('currency')}: ${selectedAcc.currency.code}',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              Text(
+                                '${l10n.tr('currentBalance')}: ',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                              MoneyText(
+                                amountMinor: selectedAcc.currentBalanceMinor,
+                                currency: selectedAcc.currency,
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
                     ),
                   ],
                   const SizedBox(height: 16),
