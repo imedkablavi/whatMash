@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.1.1+8 — 2026-12-25
+### Fixed (Phase 1 Engineering Remediation — Issue #1)
+- **Internal Transfer Approval Bypass (`statement_import_service.dart`):** `commitBatch()` now requires BOTH legs of a `matched_pair` to be explicitly approved, non-excluded, non-reversal, duplicate-resolved, mutually matched, still classified as `internal_transfer`, on valid non-conflicting distinct accounts with matching currency, opposite direction, equal positive amount, and `<= 2` day date difference. Skips safely with audit reason on failure.
+- **Reanalyze After Classification Change (`statement_import_service.dart`, `statement_transfer_matcher.dart`):** `updateRowClassification()` rejects non-editable batches, records audit log, and immediately calls `reanalyzeBatch()`. Non-transfer user classifications clear stale `matched_pair` links.
+- **Voided Transactions & Duplicate Detection (`statement_duplicate_detector.dart`, `transaction_repository.dart`):** Excluded voided transactions from active duplicate checks AND released the SQLite `UNIQUE` `dedupe_key` slot on `voidTransaction()` (preserving original key suffix `__voided_<id>`) so legitimate re-imports succeed while preserving full audit history.
+- **Account & Bank Deletion Protection (`bank_account_repository.dart`, `account_detail_screen.dart`):** Accounts with non-zero opening/current balances, recorded opening dates, or non-manual opening sources (and banks containing them) cannot be ordinarily deleted; deletion dialog displays opening balance, effective date, current balance, and linked record count and defaults to Archive.
+- **Bank Reassignment Lock & Future Opening Date Guard (`bank_account_repository.dart`, `account_form_screen.dart`):** Locked bank reassignment once financial history exists; rejected future opening-balance effective dates (local & UTC) in both UI and repository layers.
+- **Bounded Statement File Processing (`generic_excel_statement_parser.dart`, `pdf_statement_parser.dart`, `generic_csv_statement_parser.dart`, `csv_tokenizer.dart`, `statement_import_wizard_screen.dart`):** Pre-extraction ZIP central directory + chunked streaming deflate sink (defeating lying ZIP headers), chunked streaming PDF zlib/raw-deflate bounds + stream/line/fragment caps, CSV size/row/column/field limits, and sequential `withData: false` file picking.
+- **LAN Update Retry & Version State (`update_models.dart`, `manifest_verifier.dart`, `lan_update_service.dart`):** Replaced premature `highestVerifiedVersionCode` replay blocking with `highestInstalledVersionCode` / `pendingVersionCode` / `lastVerifiedApkSha256`, advancing only after verified `install_success` package/version/cert/DB-integrity checks.
+- **Ed25519 Key Continuity (`keygen.mjs`):** Fail-closed verification requiring matching private/public/embedded-Dart keys; refuses silent trust-root replacement; fresh generation requires `--bootstrap-new-trust-root`.
+- **Verified LAN Server Startup (`verify-live-server.mjs`, `build-and-publish-lan.sh`):** Checks port conflicts without killing unrelated processes, polls live pinned HTTPS `/status`, verifies Ed25519 manifest signature and APK HEAD/SHA-256 before reporting success.
+- **Encrypted Pre-Restore Safety Snapshot (`backup_service.dart`, `backup_restore_screen.dart`):** Atomic AES-256-GCM encrypted `whatmash_pre_restore_safety.whatmash.enc` with verification prior to live DB replacement, auto-cleanup of stale legacy plaintext `.json`, and explicit snapshot delete control.
+
 ## 2.1.0+7 — 2026-12-25
 ### Fixed
 - **Real Ziraat Bankası XLSX Import Repair**:

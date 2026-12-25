@@ -18,11 +18,17 @@
    - `--channel <name>` (default: `lan_dev`)
    - `--port <port>` (default: `8443` or `WHATMASH_UPDATE_PORT`)
    - `--min-compat-code <n>` (default: `1`)
-   - `--db-schema-version <n>` (default: `2`)
+   - `--db-schema-version <n>` (default: `6`)
    - `--no-server` (build, sign, and publish without launching `server.mjs`)
    - `--http` (optional fallback; HTTPS with TLS pinning is default)
 
-The script automatically fails safely if `flutter analyze`, `flutter test`, `flutter build apk --release`, `apksigner verify`, or manifest self-verification fails — leaving any previously published release untouched.
+The script automatically fails safely if Ed25519 key continuity checks, `flutter analyze`, `flutter test`, `flutter build apk --release`, `apksigner verify`, manifest self-verification, or live HTTPS startup verification (`scripts/lan-update-server/verify-live-server.mjs`) fail — leaving any previously published release untouched and never killing unrelated processes occupying the port.
+
+## Ed25519 Key Continuity (`keygen.mjs`)
+- Reuses an existing valid matching keypair without overwriting.
+- **Fails closed** if only one of `ed25519-private.pem` / `ed25519-public.b64` is missing, if they mismatch, or if they disagree with `lib/core/updates/update_public_key.dart`.
+- Refuses silent trust-root replacement when `update_public_key.dart` already embeds a trusted public key.
+- Fresh keypair generation requires `--bootstrap-new-trust-root` on an uninitialized workspace with no embedded trusted key.
 
 ## First-Time Setup on the Android Phone
 1. Ensure the phone and Linux dev machine are connected to the **same Wi-Fi network**.
