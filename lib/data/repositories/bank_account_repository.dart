@@ -79,11 +79,22 @@ class BankWithAccounts {
     required this.bank,
     required this.accounts,
     required this.totals,
+    this.activeAccounts = const [],
+    this.inactiveOrArchivedAccounts = const [],
+    this.allAccountsTotals = const CurrencyTotals(),
   });
 
   final Bank bank;
   final List<AccountWithBalance> accounts;
+
+  /// Sum of [activeAccounts] (`isActive && !isArchived`) only.
   final CurrencyTotals totals;
+
+  final List<AccountWithBalance> activeAccounts;
+  final List<AccountWithBalance> inactiveOrArchivedAccounts;
+
+  /// Informational sum of all accounts under this bank (including inactive/archived).
+  final CurrencyTotals allAccountsTotals;
 }
 
 class BankAccountRepository {
@@ -695,12 +706,31 @@ class BankAccountRepository {
       for (final bank in sortedBanks) {
         if (activeOnly && !bank.isActive) continue;
         final bankAccts = accountsByBank[bank.id] ?? const [];
-        var totals = const CurrencyTotals();
+        final activeAccts = <AccountWithBalance>[];
+        final excludedAccts = <AccountWithBalance>[];
+        var activeTotals = const CurrencyTotals();
+        var allTotals = const CurrencyTotals();
         for (final acct in bankAccts) {
-          totals = totals.add(acct.currency, acct.currentBalanceMinor);
+          allTotals = allTotals.add(acct.currency, acct.currentBalanceMinor);
+          if (BalanceService.isActiveNonArchivedAccount(acct.account)) {
+            activeAccts.add(acct);
+            activeTotals = activeTotals.add(
+              acct.currency,
+              acct.currentBalanceMinor,
+            );
+          } else {
+            excludedAccts.add(acct);
+          }
         }
         result.add(
-          BankWithAccounts(bank: bank, accounts: bankAccts, totals: totals),
+          BankWithAccounts(
+            bank: bank,
+            accounts: bankAccts,
+            totals: activeTotals,
+            activeAccounts: activeAccts,
+            inactiveOrArchivedAccounts: excludedAccts,
+            allAccountsTotals: allTotals,
+          ),
         );
       }
 

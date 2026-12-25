@@ -601,6 +601,17 @@ class AppLocalizations {
         'يتم حفظ جميع الصفوف المعتمدة في عملية SQLite واحدة؛ أي خطأ يتراجع عن الدفعة بالكامل دون المساس ببياناتك السابقة.',
     'batchCommittedSuccess':
         'تم استيراد الدفعة بنجاح مع الحفاظ على جميع السجلات السابقة',
+    'currentAsOfNow': 'الآن',
+    'periodEndBalance': 'رصيد نهاية الفترة',
+    'excludedFromTotals': 'مستبعد من الرصيد المتاح',
+    'inactiveAndArchivedSection': 'حسابات غير نشطة / مؤرشفة',
+    'unresolvedTransfersBlockTitle': 'تحويلات داخلية غير محسومة',
+    'unresolvedTransfersBlockMessage':
+        'يجب ربط أو إعادة تصنيف أو استبعاد {count} تحويل داخلي غير محسوم قبل اعتماد الدفعة.',
+    'pendingRowsBlockMessage':
+        'يجب الموافقة على أو استبعاد {count} صف قيد المراجعة قبل اعتماد الدفعة.',
+    'legacyCommittedUnmatchedHint':
+        'تنتمي هذه العملية إلى دفعة مُعتمدة سابقاً؛ افتح تفاصيل الدفعة لمراجعتها.',
     'auditLogTitle': 'سجل التدقيق',
     'clsIncome': 'دخل',
     'clsExpense': 'مصروف',
@@ -1483,6 +1494,17 @@ class AppLocalizations {
         'Onaylanan tüm satırlar tek bir SQLite işleminde kaydedilir; hata olursa mevcut veriler etkilenmeden geri alınır.',
     'batchCommittedSuccess':
         'Ekstre paketi mevcut veriler korunarak başarıyla aktarıldı',
+    'currentAsOfNow': 'Şu an',
+    'periodEndBalance': 'Dönem Sonu Bakiyesi',
+    'excludedFromTotals': 'Kullanılabilir bakiyeye dahil değil',
+    'inactiveAndArchivedSection': 'Pasif / Arşivlenmiş Hesaplar',
+    'unresolvedTransfersBlockTitle': 'Çözülmemiş İç Transferler',
+    'unresolvedTransfersBlockMessage':
+        'Paketi içe aktarmadan önce {count} çözülmemiş iç transfer satırını bağlayın, yeniden sınıflandırın veya hariç tutun.',
+    'pendingRowsBlockMessage':
+        'Paketi içe aktarmadan önce inceleme bekleyen {count} satırı onaylayın veya hariç tutun.',
+    'legacyCommittedUnmatchedHint':
+        'Bu kayıt daha önce tamamlanmış bir pakete ait; incelemek için paket ayrıntılarını açın.',
     'auditLogTitle': 'Denetim Günlüğü',
     'clsIncome': 'Gelir',
     'clsExpense': 'Gider',

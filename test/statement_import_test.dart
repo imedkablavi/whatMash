@@ -1260,12 +1260,24 @@ void main() {
         final row = d1.files.single.rows.single;
         expect(row.transferMatchStatus, 'unmatched_candidate');
 
-        // Committing without linking does NOT record it as ordinary spending
+        // Committing without linking is BLOCKED (never silently skipped or turned into spending)
         await importService.approveAllSafeRows(f1.single);
-        final c1 = await importService.commitBatch(b1);
-        expect(c1.committedTransactions, 0);
-        expect(c1.committedTransfers, 0);
+        await expectLater(
+          () => importService.commitBatch(b1),
+          throwsA(
+            isA<ValidationException>().having(
+              (e) => e.code,
+              'code',
+              'unresolved_internal_transfers',
+            ),
+          ),
+        );
+        expect(
+          (await importService.getBatchDetail(b1)).batch.status,
+          'staging',
+        );
         expect(await txRepo.getTransactions(), isEmpty);
+        expect(await db.select(db.transfers).get(), isEmpty);
 
         // Linking destination creates EXACTLY ONE Transfers record
         final b2 = await importService.createBatch(notes: 'One-sided linked');

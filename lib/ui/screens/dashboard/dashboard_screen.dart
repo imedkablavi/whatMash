@@ -15,6 +15,7 @@ import '../../../data/repositories/subscription_repository.dart';
 import '../../../data/repositories/todo_repository.dart';
 import '../../../data/repositories/transaction_repository.dart';
 import '../../../providers/app_providers.dart';
+import '../../../services/balance_service.dart';
 import '../../../services/exchange_rate_service.dart';
 import '../../widgets/common_widgets.dart';
 
@@ -55,13 +56,20 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     final accountMap = {for (final a in accounts) a.account.id: a};
 
-    // Available balance (strictly active accounts unless a specific account is selected)
+    // Current available balance (strictly active, non-archived accounts in
+    // active banks unless a specific account is selected). Period date filters
+    // apply to flows/reports only — never to the current available balance.
     var availableTotals = const CurrencyTotals();
     for (final item in accounts) {
       if (filter.accountId != null) {
         if (item.account.id != filter.accountId) continue;
       } else {
-        if (!item.account.isActive || !item.bank.isActive) continue;
+        if (!BalanceService.isEligibleForAvailableBalance(
+          item.account,
+          item.bank,
+        )) {
+          continue;
+        }
       }
       if (filter.bankId != null && item.bank.id != filter.bankId) continue;
       if (filter.currency != null && item.currency != filter.currency) continue;
@@ -70,6 +78,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         item.currentBalanceMinor,
       );
     }
+
+    final nowLocal = DateTime.now();
+    final todayStart = DateTime(nowLocal.year, nowLocal.month, nowLocal.day);
+    final isHistoricalPeriod = range.end.isBefore(todayStart);
+    final historicalTotalsAsync = isHistoricalPeriod
+        ? ref.watch(_historicalPeriodEndBalanceProvider(filter))
+        : null;
 
     // Filter activity feed by dashboard filter
     final filteredFeed = feed.where((entry) {
@@ -139,8 +154,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     var owedByMe = const CurrencyTotals();
     var owedToMe = const CurrencyTotals();
     final upcomingInstallments = <_UpcomingItem>[];
-    final today = DateTime.now();
-    final todayStart = DateTime(today.year, today.month, today.day);
 
     for (final summary in debts) {
       if (filter.currency != null && summary.currency != filter.currency) {
@@ -249,8 +262,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             ],
             _HeroBalanceCard(
               totals: availableTotals,
-              periodLabel: _periodLabel(filter, l10n),
               hasActiveFilters: hasActiveFilters,
+              historicalPeriodEndTotals: historicalTotalsAsync?.valueOrNull,
+              historicalAsOfDate: isHistoricalPeriod ? range.end : null,
               activeRate: activeRate,
               informationalSummary:
                   activeRate != null && !availableTotals.isEmpty
@@ -509,17 +523,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 class _HeroBalanceCard extends StatelessWidget {
   const _HeroBalanceCard({
     required this.totals,
-    required this.periodLabel,
     required this.hasActiveFilters,
     required this.onClearFilters,
+    this.historicalPeriodEndTotals,
+    this.historicalAsOfDate,
     this.activeRate,
     this.informationalSummary,
   });
 
   final CurrencyTotals totals;
-  final String periodLabel;
   final bool hasActiveFilters;
   final VoidCallback onClearFilters;
+  final CurrencyTotals? historicalPeriodEndTotals;
+  final DateTime? historicalAsOfDate;
   final ExchangeRateView? activeRate;
   final InformationalAssetsSummary? informationalSummary;
 
@@ -571,7 +587,7 @@ class _HeroBalanceCard extends StatelessWidget {
                   borderRadius: BorderRadius.circular(999),
                 ),
                 child: Text(
-                  periodLabel,
+                  l10n.tr('currentAsOfNow'),
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 12,
@@ -606,6 +622,57 @@ class _HeroBalanceCard extends StatelessWidget {
               ),
             ],
           ),
+          if (historicalPeriodEndTotals != null &&
+              historicalAsOfDate != null) ...[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '${l10n.tr('periodEndBalance')} '
+                      '(${intl.DateFormat('yyyy-MM-dd').format(historicalAsOfDate!)})',
+                      style: TextStyle(
+                        color: Colors.white.withValues(alpha: 0.88),
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      MoneyText(
+                        amountMinor: historicalPeriodEndTotals!.tryMinor,
+                        currency: CurrencyCode.tryCurrency,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      if (historicalPeriodEndTotals!.usdMinor != 0)
+                        MoneyText(
+                          amountMinor: historicalPeriodEndTotals!.usdMinor,
+                          currency: CurrencyCode.usd,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
           if (activeRate != null &&
               informationalSummary != null &&
               !totals.isEmpty) ...[
@@ -2420,3 +2487,16 @@ class _TodoMiniStat extends StatelessWidget {
     );
   }
 }
+
+final _historicalPeriodEndBalanceProvider = FutureProvider.autoDispose
+    .family<CurrencyTotals, DashboardFilterState>((ref, filter) async {
+      final range = filter.resolveRange();
+      final balanceService = ref.watch(balanceServiceProvider);
+      return balanceService.computeTotalsByCurrency(
+        bankId: filter.bankId,
+        accountId: filter.accountId,
+        currency: filter.currency,
+        activeOnly: filter.accountId == null,
+        asOf: range.end,
+      );
+    });

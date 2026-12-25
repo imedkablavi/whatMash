@@ -1968,6 +1968,14 @@ class _StatementImportWizardScreenState
     final hasDiscrepancy = files.any(
       (fd) => fd.reconciliation?.status == 'discrepancy',
     );
+    final unresolvedTransfersCount =
+        detail?.preview.unresolvedInternalTransfersCount ?? 0;
+    final pendingRowsCount = detail?.preview.pendingReviewRowsCount ?? 0;
+    final hasBlockingIssues =
+        hasConflict ||
+        hasDiscrepancy ||
+        unresolvedTransfersCount > 0 ||
+        pendingRowsCount > 0;
 
     return SafeArea(
       child: Container(
@@ -1985,6 +1993,30 @@ class _StatementImportWizardScreenState
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             if (_stage == 3) ...[
+              if (unresolvedTransfersCount > 0) ...[
+                Text(
+                  l10n
+                      .tr('unresolvedTransfersBlockMessage')
+                      .replaceAll('{count}', '$unresolvedTransfersCount'),
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: WhatMashColors.expenseFor(theme.brightness),
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 6),
+              ],
+              if (pendingRowsCount > 0) ...[
+                Text(
+                  l10n
+                      .tr('pendingRowsBlockMessage')
+                      .replaceAll('{count}', '$pendingRowsCount'),
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: WhatMashColors.debtFor(theme.brightness),
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 6),
+              ],
               Text(
                 l10n.tr('commitAtomicNote'),
                 style: theme.textTheme.labelSmall?.copyWith(
@@ -2024,7 +2056,7 @@ class _StatementImportWizardScreenState
                       child: Text(l10n.tr('stepAnalyzePreview')),
                     ),
                     _ => FilledButton.icon(
-                      onPressed: (hasConflict || hasDiscrepancy || _busy)
+                      onPressed: (hasBlockingIssues || _busy)
                           ? null
                           : _commitBatch,
                       icon: const Icon(Icons.check_circle_rounded),

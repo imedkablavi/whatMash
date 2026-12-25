@@ -481,17 +481,46 @@ class _UnmatchedTransfersCard extends StatelessWidget {
                         ],
                       ),
                       const SizedBox(height: 10),
-                      Align(
-                        alignment: AlignmentDirectional.centerEnd,
-                        child: OutlinedButton.icon(
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(0, 38),
+                      if (c.batchStatus == 'committed' ||
+                          c.batchStatus == 'rolled_back' ||
+                          c.batchStatus == 'cancelled') ...[
+                        Text(
+                          l10n.tr('legacyCommittedUnmatchedHint'),
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: WhatMashColors.debtFor(theme.brightness),
                           ),
-                          onPressed: () => onLink(c),
-                          icon: const Icon(Icons.link_rounded, size: 18),
-                          label: Text(l10n.tr('linkDestinationAccount')),
                         ),
-                      ),
+                        const SizedBox(height: 8),
+                        Align(
+                          alignment: AlignmentDirectional.centerEnd,
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              minimumSize: const Size(0, 38),
+                            ),
+                            onPressed: () => context.push(
+                              '/statements/batch/${c.file.batchId}',
+                            ),
+                            icon: const Icon(
+                              Icons.open_in_new_rounded,
+                              size: 18,
+                            ),
+                            label: Text(
+                              '${l10n.tr('details')} #${c.file.batchId}',
+                            ),
+                          ),
+                        ),
+                      ] else
+                        Align(
+                          alignment: AlignmentDirectional.centerEnd,
+                          child: OutlinedButton.icon(
+                            style: OutlinedButton.styleFrom(
+                              minimumSize: const Size(0, 38),
+                            ),
+                            onPressed: () => onLink(c),
+                            icon: const Icon(Icons.link_rounded, size: 18),
+                            label: Text(l10n.tr('linkDestinationAccount')),
+                          ),
+                        ),
                     ],
                   ),
                 );

@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.1.4+11 — 2026-12-25
+### Fixed (Canonical Balance Scope, Dashboard Semantics, Transfer Commit Gate & Canonical Diagnostics)
+- **Canonical Balance Breakdown & Inclusion Policy (`balance_service.dart`, `bank_account_repository.dart`, `accounts_screen.dart`):**
+  - Extended `AccountBalanceSnapshot` with `postedIncomeMinor`, `postedExpenseMinor`, `transferInMinor`, `transferOutMinor`, `voidedMovementCount`, and `isIncludedInAvailableBalance`.
+  - Added canonical static helpers `isActiveNonArchivedAccount`, `isEligibleForAvailableBalance`, `sumAvailableTotals`, and `sumActiveAccountTotals`.
+  - Partitioned `BankWithAccounts` into `activeAccounts` vs `inactiveOrArchivedAccounts`, guaranteeing `bank.totals == sum(bank.activeAccounts)` and `sum(activeBanks.totals) == availableTotals`. `AccountsScreen` clearly separates inactive/archived accounts and labels inactive banks as excluded from totals.
+- **Dashboard Date-Filter Semantics (`dashboard_screen.dart`, `app_localizations.dart`):**
+  - Replaced misleading period badge on the Current Available Balance card with `الآن` / `Şu an`.
+  - Added separate historical `periodEndBalance` (`asOf: range.end`) when viewing past periods; enforced `BalanceService.isEligibleForAvailableBalance` on the hero balance.
+- **Canonical LAN Diagnostics (`lan_diagnostic_service.dart`):**
+  - Replaced independent balance math in `_toolGetMaskedAccountSummary()` with `BalanceService.computeAllSnapshots(asOf: _clock())`, exposing non-PII `bankSummaries` and `activeAvailableTotals`.
+  - Enriched `_toolGetLatestImportDiagnostics()` with non-PII per-batch `batches` summary counts and `unmatchedTransfers` details.
+- **Strict Transfer Commit Gate (`statement_models.dart`, `statement_import_service.dart`, `statement_import_wizard_screen.dart`, `statement_import_hub_screen.dart`):**
+  - Added `_validateBatchRowsReadyForCommit()` blocking `commitBatch()` from silently skipping unresolved internal transfer rows (`unresolved_internal_transfers`) or non-duplicate pending rows (`unresolved_pending_rows`) and keeping the batch editable.
+  - Preserved duplicate-pending skipping for re-imports of already-committed statements.
+  - Added wizard warning/disable controls and safe hub navigation for legacy committed unmatched transfers.
+- **Tests:** Added `test/financial_ledger_reconciliation_test.dart` and `test/dashboard_balance_semantics_test.dart`; updated `test/statement_import_test.dart` and `test/phase1_import_remediation_test.dart` (`378 passed, 1 skipped, 0 failed`).
+
 ## 2.1.3+10 — 2026-12-25
 ### Fixed (Forward-Only LAN Update Recovery & Replay Protection)
 - **Forward-Only Rescue Release (`2.1.3+10`):** Recovers devices on `2.1.0+7` that prematurely persisted legacy `lan_update_highest_verified_version_code = 9` (causing `Version replay/rollback rejected: 9 <= 9`) without clearing app data or weakening rollback protection.

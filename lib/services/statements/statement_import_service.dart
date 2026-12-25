@@ -89,12 +89,14 @@ class UnmatchedTransferCandidate {
   const UnmatchedTransferCandidate({
     required this.row,
     required this.file,
+    this.batchStatus = 'staging',
     this.sourceAccount,
     this.sourceBank,
   });
 
   final StatementImportRow row;
   final StatementImportFile file;
+  final String batchStatus;
   final Account? sourceAccount;
   final Bank? sourceBank;
 }
@@ -1584,6 +1586,182 @@ class StatementImportService {
   // Atomic Final Commit Engine
   // ---------------------------------------------------------------------------
 
+  ({
+    List<({int rowId, String reason})> unresolvedTransfers,
+    List<int> pendingReviewRows,
+  })
+  _validateBatchRowsReadyForCommit({
+    required List<StatementImportFile> files,
+    required List<StatementImportRow> rows,
+    required Map<int, Account> accountsById,
+  }) {
+    final fileById = {for (final f in files) f.id: f};
+    final rowById = {for (final r in rows) r.id: r};
+    final unresolvedTransfers = <({int rowId, String reason})>[];
+    final pendingReviewRows = <int>[];
+
+    for (final row in rows) {
+      if (row.isReversalOrCancelled) continue;
+      if (row.approvalStatus == 'excluded') continue;
+      if (row.duplicateDecision == 'keep_existing' ||
+          row.duplicateDecision == 'exclude_verified_duplicate') {
+        continue;
+      }
+
+      final file = fileById[row.fileId];
+      final effectiveClass = StatementClassification.fromWire(
+        row.userClassification ?? row.suggestedClassification,
+      );
+      final isInternalTransfer =
+          effectiveClass == StatementClassification.internalTransfer ||
+          (row.userClassification == null &&
+              row.transferMatchStatus == 'unmatched_candidate');
+
+      if (isInternalTransfer) {
+        if (row.approvalStatus == 'pending') {
+          if (row.duplicateStatus == 'none') {
+            unresolvedTransfers.add((
+              rowId: row.id,
+              reason: 'transfer_pending_review',
+            ));
+          }
+          continue;
+        }
+
+        if (row.transferMatchStatus == 'matched_pair' &&
+            row.matchedCounterpartRowId != null) {
+          final partner = rowById[row.matchedCounterpartRowId!];
+          String? pairError;
+          if (partner == null) {
+            pairError = 'partner_missing';
+          } else if (partner.approvalStatus != 'approved') {
+            pairError = partner.approvalStatus == 'excluded'
+                ? 'partner_excluded'
+                : 'partner_not_approved';
+          } else if (partner.isReversalOrCancelled) {
+            pairError = 'partner_reversal_or_cancelled';
+          } else if (partner.duplicateDecision ==
+                  'exclude_verified_duplicate' ||
+              partner.duplicateDecision == 'keep_existing') {
+            pairError = 'partner_excluded';
+          } else if (partner.duplicateStatus != 'none' &&
+              partner.duplicateDecision != 'import_separate') {
+            pairError = 'partner_unresolved_duplicate';
+          } else if (StatementClassification.fromWire(
+                partner.userClassification ?? partner.suggestedClassification,
+              ) !=
+              StatementClassification.internalTransfer) {
+            pairError = 'stale_classification';
+          } else if (partner.transferMatchStatus != 'matched_pair' ||
+              partner.matchedCounterpartRowId != row.id) {
+            pairError = 'non_mutual_match';
+          } else {
+            final partnerFile = fileById[partner.fileId];
+            if (file == null ||
+                partnerFile == null ||
+                file.selectedAccountId == null ||
+                file.selectedBankId == null ||
+                file.selectedCurrency == null ||
+                partnerFile.selectedAccountId == null ||
+                partnerFile.selectedBankId == null ||
+                partnerFile.selectedCurrency == null) {
+              pairError = 'partner_missing';
+            } else if (file.accountIdentityStatus == 'conflict' ||
+                file.status == 'blocked_conflict' ||
+                partnerFile.accountIdentityStatus == 'conflict' ||
+                partnerFile.status == 'blocked_conflict') {
+              pairError = 'account_conflict';
+            } else if (file.selectedAccountId ==
+                partnerFile.selectedAccountId) {
+              pairError = 'same_account';
+            } else if (file.selectedCurrency != partnerFile.selectedCurrency) {
+              pairError = 'currency_mismatch';
+            } else if (row.transactionDate == null ||
+                partner.transactionDate == null) {
+              pairError = 'date_mismatch';
+            } else {
+              final rC = row.creditMinor ?? 0;
+              final rD = row.debitMinor ?? 0;
+              final pC = partner.creditMinor ?? 0;
+              final pD = partner.debitMinor ?? 0;
+              final rIsDebit = rD > 0 && rC == 0;
+              final rIsCredit = rC > 0 && rD == 0;
+              final pIsDebit = pD > 0 && pC == 0;
+              final pIsCredit = pC > 0 && pD == 0;
+              final rAmt = rIsCredit ? rC : rD;
+              final pAmt = pIsCredit ? pC : pD;
+              if (!((rIsDebit && pIsCredit) || (rIsCredit && pIsDebit)) ||
+                  rAmt <= 0 ||
+                  rAmt != pAmt) {
+                pairError = 'amount_or_direction_mismatch';
+              } else {
+                final d1 = DateTime(
+                  row.transactionDate!.year,
+                  row.transactionDate!.month,
+                  row.transactionDate!.day,
+                );
+                final d2 = DateTime(
+                  partner.transactionDate!.year,
+                  partner.transactionDate!.month,
+                  partner.transactionDate!.day,
+                );
+                if (d1.difference(d2).inDays.abs() > 2) {
+                  pairError = 'date_mismatch';
+                }
+              }
+            }
+          }
+          if (pairError != null) {
+            unresolvedTransfers.add((rowId: row.id, reason: pairError));
+          }
+        } else {
+          final destId = row.transferDestinationAccountId;
+          final sourceId = file?.selectedAccountId;
+          final sourceCurr = file?.selectedCurrency;
+          if (destId == null || destId == sourceId) {
+            unresolvedTransfers.add((
+              rowId: row.id,
+              reason: 'unmatched_transfer_no_destination',
+            ));
+          } else {
+            final destAccount = accountsById[destId];
+            if (destAccount == null) {
+              unresolvedTransfers.add((
+                rowId: row.id,
+                reason: 'destination_account_missing',
+              ));
+            } else if (destAccount.isArchived) {
+              unresolvedTransfers.add((
+                rowId: row.id,
+                reason: 'destination_account_archived',
+              ));
+            } else if (sourceCurr != null &&
+                destAccount.currency != sourceCurr) {
+              unresolvedTransfers.add((
+                rowId: row.id,
+                reason: 'currency_mismatch',
+              ));
+            }
+          }
+        }
+        continue;
+      }
+
+      if (row.approvalStatus == 'pending' && row.duplicateStatus == 'none') {
+        pendingReviewRows.add(row.id);
+      } else if (row.approvalStatus == 'approved' &&
+          row.duplicateStatus != 'none' &&
+          row.duplicateDecision != 'import_separate') {
+        pendingReviewRows.add(row.id);
+      }
+    }
+
+    return (
+      unresolvedTransfers: unresolvedTransfers,
+      pendingReviewRows: pendingReviewRows,
+    );
+  }
+
   /// Commits all approved rows of [batchId] inside ONE atomic SQLite
   /// transaction.
   ///
@@ -1681,6 +1859,32 @@ class StatementImportService {
               ]))
             .get();
     final rowById = {for (final r in rows) r.id: r};
+
+    final allAccounts = await _db.select(_db.accounts).get();
+    final accountsById = {for (final a in allAccounts) a.id: a};
+    final readiness = _validateBatchRowsReadyForCommit(
+      files: files,
+      rows: rows,
+      accountsById: accountsById,
+    );
+    if (readiness.unresolvedTransfers.isNotEmpty) {
+      final reasons = readiness.unresolvedTransfers
+          .map((e) => e.reason)
+          .toSet()
+          .join(', ');
+      throw ValidationException(
+        '${readiness.unresolvedTransfers.length} unresolved internal transfer row(s) '
+        'must be linked, reclassified, or excluded before committing ($reasons).',
+        code: 'unresolved_internal_transfers',
+      );
+    }
+    if (readiness.pendingReviewRows.isNotEmpty) {
+      throw ValidationException(
+        '${readiness.pendingReviewRows.length} pending/unresolved row(s) '
+        'must be approved or excluded before committing.',
+        code: 'unresolved_pending_rows',
+      );
+    }
 
     // Precompute deterministic account-scoped composite fingerprints per file
     // (including occurrence index for identical rows within the same file) so
@@ -1966,6 +2170,12 @@ class StatementImportService {
               throw ValidationException(
                 'Linked transfer destination account currency mismatch on row ${row.rowIndex}.',
                 code: 'currency_mismatch',
+              );
+            }
+            if (destAccount.isArchived) {
+              throw ValidationException(
+                'Linked transfer destination account is archived on row ${row.rowIndex}.',
+                code: 'account_archived',
               );
             }
 
@@ -2607,6 +2817,24 @@ class StatementImportService {
       }
     }
 
+    final readiness = _validateBatchRowsReadyForCommit(
+      files: files,
+      rows: allRows,
+      accountsById: accountById,
+    );
+    final blockingUnresolvedTransfers = readiness.unresolvedTransfers
+        .where((e) => e.reason != 'transfer_pending_review')
+        .toList();
+    if (blockingUnresolvedTransfers.isNotEmpty) {
+      final reasons = blockingUnresolvedTransfers
+          .map((e) => e.reason)
+          .toSet()
+          .join(', ');
+      blockingReasons.add(
+        '${blockingUnresolvedTransfers.length} unresolved internal transfer row(s) ($reasons).',
+      );
+    }
+
     final preview = ImportPreviewSummary(
       batchId: batchId,
       totalFiles: files.length,
@@ -2623,6 +2851,8 @@ class StatementImportService {
       duplicateCandidatesCount: duplicateCount,
       conflictFilesCount: conflictFilesCount,
       discrepancyFilesCount: discrepancyFilesCount,
+      unresolvedInternalTransfersCount: readiness.unresolvedTransfers.length,
+      pendingReviewRowsCount: readiness.pendingReviewRows.length,
       canCommitNormally: blockingReasons.isEmpty && files.isNotEmpty,
       blockingReasons: blockingReasons,
     );
@@ -2651,6 +2881,14 @@ class StatementImportService {
     )..where((f) => f.id.isIn(fileIds))).get();
     final fileById = {for (final f in files) f.id: f};
 
+    final batchIds = files.map((f) => f.batchId).toSet().toList();
+    final batches = batchIds.isEmpty
+        ? const <StatementImportBatche>[]
+        : await (_db.select(
+            _db.statementImportBatches,
+          )..where((b) => b.id.isIn(batchIds))).get();
+    final batchStatusById = {for (final b in batches) b.id: b.status};
+
     final banks = await _db.select(_db.banks).get();
     final accounts = await _db.select(_db.accounts).get();
     final bankById = {for (final b in banks) b.id: b};
@@ -2667,6 +2905,7 @@ class StatementImportService {
       return UnmatchedTransferCandidate(
         row: r,
         file: file,
+        batchStatus: batchStatusById[file.batchId] ?? 'staging',
         sourceAccount: acc,
         sourceBank: bank,
       );

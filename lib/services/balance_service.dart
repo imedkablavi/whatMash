@@ -22,6 +22,11 @@ class AccountBalanceSnapshot {
     required this.lastStatementBalanceMinor,
     required this.lastStatementBalanceDate,
     required this.preAnchorMovementCount,
+    this.postedIncomeMinor = 0,
+    this.postedExpenseMinor = 0,
+    this.transferInMinor = 0,
+    this.transferOutMinor = 0,
+    this.voidedMovementCount = 0,
     this.futureScheduledDeltaMinor = 0,
     this.futureScheduledMovementCount = 0,
   });
@@ -31,6 +36,11 @@ class AccountBalanceSnapshot {
   final int openingBalanceMinor;
   final DateTime? openingBalanceDate;
   final String openingBalanceSource;
+  final int postedIncomeMinor;
+  final int postedExpenseMinor;
+  final int transferInMinor;
+  final int transferOutMinor;
+  final int voidedMovementCount;
   final int postedDeltaMinor;
   final int currentBalanceMinor;
   final int? lastStatementBalanceMinor;
@@ -38,6 +48,10 @@ class AccountBalanceSnapshot {
   final int preAnchorMovementCount;
   final int futureScheduledDeltaMinor;
   final int futureScheduledMovementCount;
+
+  /// `true` when this account contributes to active overall available balance.
+  bool get isIncludedInAvailableBalance =>
+      BalanceService.isEligibleForAvailableBalance(account, bank);
 
   /// Projected balance including posted movements and future-scheduled
   /// (post-cutoff) movements, in exact integer minor units.
@@ -78,6 +92,42 @@ class BalanceService {
   BalanceService(this._db);
 
   final AppDatabase _db;
+
+  /// Canonical account inclusion policy for bank active totals.
+  static bool isActiveNonArchivedAccount(Account account) =>
+      account.isActive && !account.isArchived;
+
+  /// Canonical account inclusion policy for overall available balance.
+  static bool isEligibleForAvailableBalance(Account account, Bank bank) =>
+      isActiveNonArchivedAccount(account) && bank.isActive;
+
+  /// Sums TRY and USD balances separately across active, non-archived accounts
+  /// belonging to active banks.
+  static CurrencyTotals sumAvailableTotals(
+    Iterable<AccountBalanceSnapshot> snapshots,
+  ) {
+    var totals = const CurrencyTotals();
+    for (final snapshot in snapshots) {
+      if (!isEligibleForAvailableBalance(snapshot.account, snapshot.bank)) {
+        continue;
+      }
+      totals = totals.add(snapshot.currency, snapshot.currentBalanceMinor);
+    }
+    return totals;
+  }
+
+  /// Sums TRY and USD balances separately across active, non-archived accounts
+  /// regardless of bank active status.
+  static CurrencyTotals sumActiveAccountTotals(
+    Iterable<AccountBalanceSnapshot> snapshots,
+  ) {
+    var totals = const CurrencyTotals();
+    for (final snapshot in snapshots) {
+      if (!isActiveNonArchivedAccount(snapshot.account)) continue;
+      totals = totals.add(snapshot.currency, snapshot.currentBalanceMinor);
+    }
+    return totals;
+  }
 
   Future<AccountBalanceSnapshot> computeAccountSnapshot(
     int accountId, {
@@ -290,8 +340,7 @@ class BalanceService {
     for (final account in accounts) {
       final bank = bankMap[account.bankId];
       if (bank == null) continue;
-      if (activeOnly &&
-          (!account.isActive || account.isArchived || !bank.isActive)) {
+      if (activeOnly && !isEligibleForAvailableBalance(account, bank)) {
         continue;
       }
       if (excludeArchived && account.isArchived) continue;
@@ -336,6 +385,11 @@ class BalanceService {
         ? DateTime(localAnchor.year, localAnchor.month, localAnchor.day)
         : null;
 
+    var postedIncome = 0;
+    var postedExpense = 0;
+    var transferIn = 0;
+    var transferOut = 0;
+    var voidedCount = 0;
     var postedDelta = 0;
     var preAnchorCount = 0;
     var futureScheduledDelta = 0;
@@ -343,7 +397,10 @@ class BalanceService {
 
     for (final tx in transactions) {
       if (tx.accountId != account.id) continue;
-      if (tx.isVoided) continue;
+      if (tx.isVoided) {
+        voidedCount++;
+        continue;
+      }
 
       final localDate = _toLocal(tx.date);
       if (anchorStart != null && localDate.isBefore(anchorStart)) {
@@ -362,6 +419,11 @@ class BalanceService {
         futureScheduledCount++;
       } else {
         postedDelta += delta;
+        if (delta > 0) {
+          postedIncome += delta;
+        } else if (delta < 0) {
+          postedExpense += -delta;
+        }
       }
     }
 
@@ -375,6 +437,7 @@ class BalanceService {
           futureScheduledCount++;
         } else {
           postedDelta -= tr.sourceAmountMinor;
+          transferOut += tr.sourceAmountMinor;
         }
       }
       if (tr.destinationAccountId == account.id) {
@@ -385,6 +448,7 @@ class BalanceService {
           futureScheduledCount++;
         } else {
           postedDelta += tr.destinationAmountMinor;
+          transferIn += tr.destinationAmountMinor;
         }
       }
     }
@@ -395,6 +459,11 @@ class BalanceService {
       openingBalanceMinor: account.openingBalanceMinor,
       openingBalanceDate: account.openingBalanceDate,
       openingBalanceSource: account.openingBalanceSource,
+      postedIncomeMinor: postedIncome,
+      postedExpenseMinor: postedExpense,
+      transferInMinor: transferIn,
+      transferOutMinor: transferOut,
+      voidedMovementCount: voidedCount,
       postedDeltaMinor: postedDelta,
       currentBalanceMinor: account.openingBalanceMinor + postedDelta,
       lastStatementBalanceMinor: account.lastStatementBalanceMinor,

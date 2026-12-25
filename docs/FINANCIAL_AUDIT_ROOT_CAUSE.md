@@ -21,3 +21,11 @@
 
 ## Additional Unverified Bank Formats
 Per Phase 8: the five supplied workbooks are **Ziraat Bankası exports only**. References to `Yapı Kredi` or `Albaraka` inside Ziraat descriptions are NOT independent statement formats; do **not** consider Yapı Kredi or Albaraka parsers verified against real exports until their own original XLSX/CSV files are supplied as golden fixtures.
+
+## Live Phone Diagnostic Audit (`v2.1.3+10` → `v2.1.4+11`, 2026-12-25)
+- **Database Health:** Schema `v6` (`36` tables), `integrity_check: ok`, `0` FK violations, `3` banks, `7` active accounts (`0` archived), `9` posted transactions (`0` voided), `4` transfers.
+- **Clarified `2,936.00 TRY` Discrepancy:** Account `id=1` (`5001`) has `opening = +1,537.00 TRY` and **`current = +1,468.00 TRY`** (positive, not negative). Sum of Ziraat accounts: `+1,468.00 + 0.00 + 0.00 - 50.00 - 1,390.00 = +28.00 TRY`. Combined with Albaraka (`+2,300.00 TRY`) and Yapı Kredi (`+151.00 TRY`) = **`+2,479.00 TRY`**. Thus `2,936.00 TRY = 2 × 1,468.00 TRY` (sign-reading mismatch, not a missing transaction or hidden account).
+- **Proven Software Defects Fixed in `v2.1.4+11`:**
+  - **RC-7 (`statement_import_service.dart`):** `commitBatch()` previously silently skipped pending rows and unlinked `unmatched_candidate` transfers while marking batches/files `committed` (leaving legacy `batchId=2` committed with pending rows). Fixed with `_validateBatchRowsReadyForCommit()` blocking silent finalization.
+  - **RC-8 (`bank_account_repository.dart`, `accounts_screen.dart`, `dashboard_screen.dart`):** Per-bank totals previously mixed inactive/archived accounts while overall available balance filtered them, and the hero balance displayed a monthly period badge instead of current-as-of-now. Fixed with unified `BalanceService` inclusion policy and separate historical `periodEndBalance`.
+  - **RC-9 (`lan_diagnostic_service.dart`):** `_toolGetMaskedAccountSummary()` computed balances independently instead of using `BalanceService`. Fixed to delegate to `BalanceService.computeAllSnapshots()` and expose non-PII `batches` & `unmatchedTransfers` in `get_latest_import_diagnostics`.

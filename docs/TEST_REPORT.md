@@ -1,22 +1,29 @@
-# WhatMash — Test Report (`v2.1.3+10`)
+# WhatMash — Test Report (`v2.1.4+11`)
 
-**Date:** 2026-12-25  
-**Version:** `2.1.3+10` (`com.whatmash.app`)
-**Flutter / Dart:** Flutter `3.44.2` (stable) / Dart `3.12.2`  
+**Date:** 2026-12-25
+**Version:** `2.1.4+11` (`com.whatmash.app`)
+**Flutter / Dart:** Flutter `3.44.2` (stable) / Dart `3.12.2`
 **Database Schema:** `v6` (`36` tables)
 
 ## Automated Verification Summary
 
 | Command | Result |
 |---|---|
-| `dart format --output=none --set-exit-if-changed .` | **PASS** — `144 files (0 changed)` |
+| `dart format --output=none --set-exit-if-changed .` | **PASS** — `146 files (0 changed)` |
 | `flutter analyze` | **PASS** — `No issues found!` |
-| `flutter test -r compact` | **PASS** — **`372 passed, 1 skipped, 0 failed`** (skipped test is opt-in `WHATMASH_LOCAL_ZIRAAT_DIR`) |
+| `flutter test -r compact` | **PASS** — **`378 passed, 1 skipped, 0 failed`** (skipped test is opt-in `WHATMASH_LOCAL_ZIRAAT_DIR`) |
 | `node --test scripts/lan-update-server/*.test.mjs scripts/lan-diagnostics-bridge/test-bridge.mjs` | **PASS** — **`17 passed, 0 failed`** (`6` Ed25519 key continuity + `6` server startup + `5` diagnostics bridge) |
 | `(cd android && JAVA_HOME=/home/linuxbrew/.linuxbrew/opt/openjdk@17 ./gradlew :app:compileReleaseKotlin)` | **PASS** — `BUILD SUCCESSFUL` (no `junit` JVM unit-test harness configured/cached) |
 | `./scripts/build-and-publish-lan.sh --channel lan_dev --host 192.168.1.108 --port 8443 ...` + live `verify-live-server.mjs` | **PASS** — all 7 build/publish stages + live pinned HTTPS verification |
-| `flutter build apk --release` | **PASS** — `build/app/outputs/flutter-apk/app-release.apk` (`85,244,197 bytes` / `85.2 MB`, SHA-256 `5d1145a56f0d326cb7ac1060be8f4e8e18c7b6688de61aa39de11210fbb35be9`) |
+| `flutter build apk --release` | **PASS** — `build/app/outputs/flutter-apk/app-release.apk` (`85,260,653 bytes` / `85.3 MB`, SHA-256 `678127c70297ef3729a3f20fb1ca9cd197f3fec2090f0d6b9f8a6ee4c6d1d65c`) |
 | `apksigner verify --verbose --print-certs` | **PASS** — APK Signature Scheme v2: `true`, 1 signer, cert SHA-256 `2ebe242a500eb752a3f88fbe221540a694a1d1508b61d352ad8607f1bb9ccfc7` |
+
+## Financial Ledger Reconciliation Suites (`v2.1.4+11`)
+
+| File | Coverage |
+|---|---|
+| `test/financial_ledger_reconciliation_test.dart` | Bank active child sum == bank group total (TRY/USD separated), overall available excludes inactive/archived accounts & inactive banks, opening-balance date anchor & same-day inclusion, voided exclusion, future separation & `asOf`, `LanDiagnosticService` matching `BalanceService` with zero PII, 6 unmatched transfers blocked from commit, pending non-duplicate row blocked from commit |
+| `test/dashboard_balance_semantics_test.dart` | Dashboard labels current balance as current (`Şu an`), keeps current balance unchanged when changing date filter, and shows separate historical period-end balance (`Dönem Sonu Bakiyesi`) |
 
 ## Rescue Release Replay Recovery Suite (`v2.1.3+10`)
 
@@ -46,7 +53,7 @@
 | `scripts/lan-update-server/keygen.test.mjs` (`6 passed`) | Clean bootstrap, matching reuse, missing private key, missing public key, mismatched pair, refuse silent trust-root replacement |
 | `scripts/lan-update-server/server-startup.test.mjs` (`6 passed`) | Pinned HTTPS verification & clean shutdown, occupied port, invalid TLS pin, missing APK, tampered manifest, unreachable endpoint |
 
-**Total:** **`372` Dart tests passed, `1` opt-in skipped + `17` Node.js tests passed (`0` failures)**.
+**Total:** **`378` Dart tests passed, `1` opt-in skipped + `17` Node.js tests passed (`0` failures)**.
 
 ## On-Device / Emulator Status
 - **BLOCKED — no physical Android device or emulator attached (`adb devices -l` returned empty).**

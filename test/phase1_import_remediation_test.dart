@@ -127,20 +127,22 @@ void main() {
         approvalStatus: 'pending',
       );
 
-      final summary = await importService.commitBatch(p.batchId);
-      expect(summary.committedTransfers, 0);
-      expect(summary.committedTransactions, 0);
+      await expectLater(
+        () => importService.commitBatch(p.batchId),
+        throwsA(
+          isA<ValidationException>().having(
+            (e) => e.code,
+            'code',
+            'unresolved_internal_transfers',
+          ),
+        ),
+      );
       expect(await db.select(db.transfers).get(), isEmpty);
       expect(await db.select(db.transactions).get(), isEmpty);
-
-      final logs =
-          await (db.select(db.statementImportAuditLogs)..where(
-                (l) =>
-                    l.eventType.equals('row_skipped_unresolved_transfer_pair'),
-              ))
-              .get();
-      expect(logs, isNotEmpty);
-      expect(logs.first.detailsJson, contains('partner_not_approved'));
+      expect(
+        (await importService.getBatchDetail(p.batchId)).batch.status,
+        'staging',
+      );
     });
 
     test('2. debit pending, credit approved -> no transfer created', () async {
@@ -159,10 +161,21 @@ void main() {
         approvalStatus: 'approved',
       );
 
-      final summary = await importService.commitBatch(p.batchId);
-      expect(summary.committedTransfers, 0);
-      expect(summary.committedTransactions, 0);
+      await expectLater(
+        () => importService.commitBatch(p.batchId),
+        throwsA(
+          isA<ValidationException>().having(
+            (e) => e.code,
+            'code',
+            'unresolved_internal_transfers',
+          ),
+        ),
+      );
       expect(await db.select(db.transfers).get(), isEmpty);
+      expect(
+        (await importService.getBatchDetail(p.batchId)).batch.status,
+        'staging',
+      );
     });
 
     test('3. one leg excluded -> no transfer created', () async {
@@ -181,10 +194,21 @@ void main() {
         approvalStatus: 'excluded',
       );
 
-      final summary = await importService.commitBatch(p.batchId);
-      expect(summary.committedTransfers, 0);
-      expect(summary.committedTransactions, 0);
+      await expectLater(
+        () => importService.commitBatch(p.batchId),
+        throwsA(
+          isA<ValidationException>().having(
+            (e) => e.code,
+            'code',
+            'unresolved_internal_transfers',
+          ),
+        ),
+      );
       expect(await db.select(db.transfers).get(), isEmpty);
+      expect(
+        (await importService.getBatchDetail(p.batchId)).batch.status,
+        'staging',
+      );
     });
 
     test(
@@ -214,10 +238,21 @@ void main() {
           ),
         );
 
-        final summary = await importService.commitBatch(p.batchId);
-        expect(summary.committedTransfers, 0);
-        expect(summary.committedTransactions, 0);
+        await expectLater(
+          () => importService.commitBatch(p.batchId),
+          throwsA(
+            isA<ValidationException>().having(
+              (e) => e.code,
+              'code',
+              'unresolved_internal_transfers',
+            ),
+          ),
+        );
         expect(await db.select(db.transfers).get(), isEmpty);
+        expect(
+          (await importService.getBatchDetail(p.batchId)).batch.status,
+          'staging',
+        );
       },
     );
 
@@ -335,10 +370,21 @@ void main() {
           ),
         );
 
-        final summary = await importService.commitBatch(batchId);
-        expect(summary.committedTransfers, 0);
-        expect(summary.committedTransactions, 0);
+        await expectLater(
+          () => importService.commitBatch(batchId),
+          throwsA(
+            isA<ValidationException>().having(
+              (e) => e.code,
+              'code',
+              'unresolved_internal_transfers',
+            ),
+          ),
+        );
         expect(await db.select(db.transfers).get(), isEmpty);
+        expect(
+          (await importService.getBatchDetail(batchId)).batch.status,
+          'staging',
+        );
       },
     );
 
@@ -370,6 +416,30 @@ void main() {
         )).single;
         await importService.approveAllSafeRows(fileA);
         await importService.approveAllSafeRows(fileB);
+
+        // The 2nd debit (VIR-2) is genuinely unmatched, so committing while it
+        // remains approved must be blocked rather than silently dropped.
+        await expectLater(
+          () => importService.commitBatch(batchId),
+          throwsA(
+            isA<ValidationException>().having(
+              (e) => e.code,
+              'code',
+              'unresolved_internal_transfers',
+            ),
+          ),
+        );
+        expect(await db.select(db.transfers).get(), isEmpty);
+
+        // Excluding the unmatched VIR-2 row allows committing the exact 1-to-1 pair.
+        final detail = await importService.getBatchDetail(batchId);
+        final unmatchedRow = detail.files
+            .expand((f) => f.rows)
+            .singleWhere((r) => r.referenceId == 'VIR-2');
+        await importService.updateRowApproval(
+          rowId: unmatchedRow.id,
+          approvalStatus: 'excluded',
+        );
 
         final summary = await importService.commitBatch(batchId);
         expect(summary.committedTransfers, 1);
