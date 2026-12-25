@@ -4,7 +4,7 @@
 
 - **Repository Visibility:** Public GitHub source repository (`https://github.com/imedkablavi/whatMash`) — application runtime data remains strictly local on the device (no backend, no accounts, no telemetry)
 - **Package ID:** `com.whatmash.app`
-- **Current Version:** `2.1.1+8`
+- **Current Version:** `2.1.2+9`
 - **Database Schema:** Drift / SQLite `v6` (`36` tables)
 - **Primary Currencies:** Turkish Lira (`TRY` / `₺`) and US Dollar (`USD` / `$`) — strictly separated in every ledger, report, budget, savings goal, and widget
 - **Interface:** Arabic-first RTL with Turkish (`tr`) LTR localization and Material 3 light/dark/system themes
@@ -316,3 +316,7 @@ See [docs/BUILD_AND_INSTALL.md](docs/BUILD_AND_INSTALL.md) for full details and 
 - [Roadmap](docs/ROADMAP.md) · [Master Roadmap](docs/MASTER_ROADMAP.md)
 - [Changelog](docs/CHANGELOG.md)
 - [Feature Acceptance Report](docs/FEATURE_ACCEPTANCE_REPORT.md)
+- [Comprehensive QA & Hardening Report](docs/QA_COMPREHENSIVE_REPORT.md)
+- [Error Catalog & Installer Mapping](docs/ERROR_CATALOG.md)
+- [LAN Update Troubleshooting](docs/LAN_UPDATE_TROUBLESHOOTING.md)
+- [Financial Integrity Test Matrix](docs/FINANCIAL_INTEGRITY_TEST_MATRIX.md)

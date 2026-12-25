@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -6,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:whatmash/core/currency.dart';
 import 'package:whatmash/core/errors/app_exception.dart';
+import 'package:whatmash/core/statements/csv_tokenizer.dart';
 import 'package:whatmash/core/statements/statement_models.dart';
 import 'package:whatmash/core/statements/statement_parser_registry.dart';
 import 'package:whatmash/core/statements/ziraat_statement_parser.dart';
@@ -442,6 +444,179 @@ void main() {
         }
         expect(multiRowGroups, _expectedMultiRowFisNoGroups);
         expect(bankFeeRowCount, greaterThan(0));
+
+        // Verify combined reconciliation credits/debits/net across the 5 files.
+        var recCredits = 0;
+        var recDebits = 0;
+        var recOpening = 0;
+        var recLatest = 0;
+        for (final fd in detail.files) {
+          final rec = fd.reconciliation!;
+          recCredits += rec.totalCreditsMinor;
+          recDebits += rec.totalDebitsMinor;
+          recOpening += rec.reportedOpeningMinor ?? 0;
+          recLatest += rec.reportedClosingMinor ?? 0;
+        }
+        expect(recCredits, _expectedCombinedCreditsMinor);
+        expect(recDebits, _expectedCombinedDebitsMinor);
+        expect(recCredits - recDebits, _expectedCombinedNetMinor);
+        expect(recOpening, _expectedCombinedOpeningMinor);
+        expect(recLatest, _expectedCombinedLatestMinor);
+      },
+    );
+
+    test(
+      'oldest-first vs newest-first chain validation produces identical balances and 0 mismatches for all 5 files',
+      () {
+        for (final spec in _goldenSpecs) {
+          final parsed = registry.parseFile(
+            fileName: spec.fileName,
+            bytes: _loadFixtureBytes(spec.fileName),
+          );
+          final original = parsed.sections.single;
+          expect(original.chainMismatchCount, 0);
+
+          // Construct the opposite row order (oldest-first <-> newest-first).
+          final reversedRows = original.rawDataRows.reversed.toList();
+          final block = <List<String>>[
+            ['Hesap hareketleri'],
+            ['Hesap Numarası: ${original.detectedAccountIdentifier}'],
+            original.headers,
+            ...reversedRows,
+          ];
+          final reparsedReversed = buildSectionFromBlock(
+            blockRows: block,
+            sectionLabel: original.sectionLabel,
+          );
+
+          expect(
+            reparsedReversed.rows,
+            hasLength(spec.expectedRows),
+            reason: '${spec.fileName} reversed row count',
+          );
+          expect(
+            reparsedReversed.chainMismatchCount,
+            0,
+            reason:
+                '${spec.fileName} reversed order must still have 0 chain mismatches',
+          );
+          expect(
+            reparsedReversed.reportedOpeningBalanceMinor,
+            spec.expectedInferredOpeningMinor,
+            reason: '${spec.fileName} reversed inferred opening balance',
+          );
+          expect(
+            reparsedReversed.reportedClosingBalanceMinor,
+            spec.expectedLatestBalanceMinor,
+            reason: '${spec.fileName} reversed latest statement balance',
+          );
+          expect(
+            reparsedReversed.openingBalanceProvenance,
+            'inferred_from_oldest_row',
+          );
+
+          // Confirm credits/debits totals are strictly invariant to ordering.
+          final origCredits = original.rows.fold<int>(
+            0,
+            (s, r) => s + (r.creditMinor ?? 0),
+          );
+          final origDebits = original.rows.fold<int>(
+            0,
+            (s, r) => s + (r.debitMinor ?? 0),
+          );
+          final revCredits = reparsedReversed.rows.fold<int>(
+            0,
+            (s, r) => s + (r.creditMinor ?? 0),
+          );
+          final revDebits = reparsedReversed.rows.fold<int>(
+            0,
+            (s, r) => s + (r.debitMinor ?? 0),
+          );
+          expect(revCredits, origCredits);
+          expect(revDebits, origDebits);
+        }
+      },
+    );
+
+    test(
+      'wrong currency mapping flags conflict and blocks commit and cross-currency transfer linking',
+      () async {
+        final usdAccountId = await bankAccountRepo.createAccount(
+          bankId: ziraatBankId,
+          name: 'Ziraat 9001 USD',
+          currency: CurrencyCode.usd,
+          maskedAccountNumber: '****9001',
+          accountIdentifier: 'TR000001000000000000009001',
+          openingBalanceMinor: 0,
+        );
+
+        // 1. USD statement mapped to TRY account 5001 -> conflict & blocked commit.
+        final usdBatchId = await importService.createBatch();
+        final usdFileId = (await importService.stageFileBytes(
+          batchId: usdBatchId,
+          fileName: 'ziraat_usd.csv',
+          bytes: Uint8List.fromList(
+            utf8.encode(
+              'Hesap Numarası: ****5001\n'
+              'Tarih;Fiş No;Açıklama;İşlem Tutarı;Bakiye\n'
+              '10.05.2026;F-1;Incoming Wire;+100,00 USD;100,00 USD\n',
+            ),
+          ),
+          bankId: ziraatBankId,
+          accountId: accountIds['5001'],
+        )).single;
+
+        final detail = await importService.getBatchDetail(usdBatchId);
+        expect(detail.files.single.file.accountIdentityStatus, 'conflict');
+        expect(detail.files.single.file.status, 'blocked_conflict');
+        expect(detail.preview.conflictFilesCount, 1);
+        expect(detail.preview.canCommitNormally, isFalse);
+
+        await importService.approveAllSafeRows(usdFileId);
+        await expectLater(
+          importService.commitBatch(usdBatchId),
+          throwsA(
+            isA<ValidationException>().having(
+              (e) => e.code,
+              'code',
+              'account_conflict',
+            ),
+          ),
+        );
+        expect(await db.select(db.transactions).get(), isEmpty);
+
+        // 2. Linking an unmatched transfer candidate to a USD account is rejected.
+        final xferBatchId = await importService.createBatch();
+        await importService.stageFileBytes(
+          batchId: xferBatchId,
+          fileName: 'unmatched_try.csv',
+          bytes: Uint8List.fromList(
+            utf8.encode(
+              'Hesap Numarası: ****5001\n'
+              'Tarih;Fiş No;Açıklama;İşlem Tutarı;Bakiye\n'
+              '12.05.2026;V-1;VIRMAN KENDI HESAP ****9001;-50,00 TRY;950,00 TRY\n',
+            ),
+          ),
+          bankId: ziraatBankId,
+          accountId: accountIds['5001'],
+        );
+        final xferRow = (await importService.getBatchDetail(
+          xferBatchId,
+        )).files.single.rows.single;
+        await expectLater(
+          importService.linkUnmatchedTransfer(
+            rowId: xferRow.id,
+            destinationAccountId: usdAccountId,
+          ),
+          throwsA(
+            isA<ValidationException>().having(
+              (e) => e.code,
+              'code',
+              'currency_mismatch',
+            ),
+          ),
+        );
+        expect(await db.select(db.transfers).get(), isEmpty);
       },
     );
   });
@@ -691,6 +866,199 @@ void main() {
             activeOnly: true,
           );
           expect(combined.tryMinor, _expectedCombinedLatestMinor);
+          expect(combined.usdMinor, 0);
+
+          // Explicitly verify openingBalanceDate anchors and per-account closing balances.
+          for (final spec in _goldenSpecs) {
+            final snap = await balanceService.computeAccountSnapshot(
+              accountIds[spec.suffix]!,
+            );
+            expect(snap.openingBalanceDate, isNotNull);
+            expect(snap.openingBalanceSource, 'inferred_statement');
+            expect(
+              snap.lastStatementBalanceMinor,
+              spec.expectedLatestBalanceMinor,
+            );
+            expect(snap.currentBalanceMinor, spec.expectedLatestBalanceMinor);
+            expect(snap.reconciliationDifferenceMinor, 0);
+            expect(snap.isReconciled, isTrue);
+          }
+        },
+      );
+
+      test(
+        're-importing after voiding an imported Ziraat transaction restores exact balance with intact audit trail',
+        () async {
+          // 1. Initial commit of all 5 fixtures + anchor all inferred opening balances.
+          final first = await _stageAllFiveFiles(
+            importService: importService,
+            bankId: ziraatBankId,
+            accountIdsBySuffix: accountIds,
+          );
+          for (final fileId in first.fileIdsBySuffix.values) {
+            await importService.approveAllSafeRows(fileId);
+          }
+          final firstCommit = await importService.commitBatch(first.batchId);
+          expect(
+            firstCommit.committedTransactions,
+            _expectedCommittedTransactions,
+          );
+          expect(firstCommit.committedTransfers, _expectedVirmanPairs);
+
+          for (final spec in _goldenSpecs) {
+            await importService.applyInferredOpeningBalanceIfConfirmed(
+              fileId: first.fileIdsBySuffix[spec.suffix]!,
+            );
+          }
+          expect(
+            (await balanceService.computeAccountSnapshot(
+              accountIds['5001']!,
+            )).currentBalanceMinor,
+            153778,
+          );
+
+          // Committed batch rows must reject edits with batch_not_editable.
+          final firstDetail = await importService.getBatchDetail(first.batchId);
+          final firstRow5001 = firstDetail.files
+              .singleWhere((f) => f.file.fileName == 'ziraat_5001.xlsx')
+              .rows
+              .first;
+          await expectLater(
+            importService.updateRowApproval(
+              rowId: firstRow5001.id,
+              approvalStatus: 'excluded',
+            ),
+            throwsA(
+              isA<ValidationException>().having(
+                (e) => e.code,
+                'code',
+                'batch_not_editable',
+              ),
+            ),
+          );
+
+          // 2. Void one imported transaction on account 5001 (prefer one in a shared Fiş No group).
+          final txs5001 = await (db.select(
+            db.transactions,
+          )..where((t) => t.accountId.equals(accountIds['5001']!))).get();
+          final refCounts = <String, int>{};
+          for (final tx in txs5001) {
+            final ref = tx.reference?.trim() ?? '';
+            if (ref.isNotEmpty) {
+              refCounts.update(ref, (v) => v + 1, ifAbsent: () => 1);
+            }
+          }
+          final targetTx = txs5001.firstWhere(
+            (tx) => (refCounts[tx.reference?.trim() ?? ''] ?? 0) > 1,
+            orElse: () => txs5001.first,
+          );
+          final origDedupeKey = targetTx.dedupeKey;
+          expect(origDedupeKey, isNotNull);
+          final expectedDelta = targetTx.type == 'income'
+              ? targetTx.amountMinor
+              : -targetTx.amountMinor;
+
+          await txRepo.voidTransaction(
+            targetTx.id,
+            reason: 'QA void before re-import',
+          );
+
+          // Balance on 5001 drops out of reconciliation by exactly targetTx amount.
+          final voidedSnap = await balanceService.computeAccountSnapshot(
+            accountIds['5001']!,
+          );
+          expect(voidedSnap.currentBalanceMinor, 153778 - expectedDelta);
+          expect(voidedSnap.isReconciled, isFalse);
+          expect(voidedSnap.reconciliationDifferenceMinor, -expectedDelta);
+
+          // 3. Re-import all 5 files -> exactly 1 row is non-duplicate, 403/404 are exact_reference.
+          final second = await _stageAllFiveFiles(
+            importService: importService,
+            bankId: ziraatBankId,
+            accountIdsBySuffix: accountIds,
+          );
+          final secondDetail = await importService.getBatchDetail(
+            second.batchId,
+          );
+          final allSecondRows = secondDetail.files
+              .expand((f) => f.rows)
+              .toList();
+          expect(allSecondRows, hasLength(_expectedTotalRows));
+          expect(
+            allSecondRows.where((r) => r.duplicateStatus == 'none'),
+            hasLength(1),
+          );
+          expect(
+            allSecondRows.where((r) => r.duplicateStatus == 'exact_reference'),
+            hasLength(_expectedTotalRows - 1),
+          );
+
+          // approveAllSafeRows approves ONLY the 1 voided row on 5001 and 0 on the others.
+          var totalApproved = 0;
+          for (final spec in _goldenSpecs) {
+            final approved = await importService.approveAllSafeRows(
+              second.fileIdsBySuffix[spec.suffix]!,
+            );
+            if (spec.suffix == '5001') {
+              expect(approved, 1);
+            } else {
+              expect(approved, 0);
+            }
+            totalApproved += approved;
+          }
+          expect(totalApproved, 1);
+
+          final secondCommit = await importService.commitBatch(second.batchId);
+          expect(secondCommit.committedTransactions, 1);
+          expect(secondCommit.committedTransfers, 0);
+
+          // 4. Audit trail intact: original voided tx preserved, new active tx matches original dedupeKey.
+          final finalTxs = await db.select(db.transactions).get();
+          expect(finalTxs, hasLength(_expectedCommittedTransactions + 1));
+
+          final preservedVoided = finalTxs.singleWhere(
+            (t) => t.id == targetTx.id,
+          );
+          expect(preservedVoided.isVoided, isTrue);
+          expect(preservedVoided.voidedAt, isNotNull);
+          expect(preservedVoided.voidReason, 'QA void before re-import');
+          expect(
+            preservedVoided.dedupeKey,
+            '${origDedupeKey}__voided_${targetTx.id}',
+          );
+
+          final reimportedTx = finalTxs.singleWhere(
+            (t) => !t.isVoided && t.dedupeKey == origDedupeKey,
+          );
+          expect(reimportedTx.id, isNot(targetTx.id));
+          expect(reimportedTx.accountId, targetTx.accountId);
+          expect(reimportedTx.amountMinor, targetTx.amountMinor);
+          expect(reimportedTx.type, targetTx.type);
+
+          final secondLogs = await importService.getAuditLogs(second.batchId);
+          expect(
+            secondLogs.any(
+              (l) =>
+                  l.eventType == 'batch_committed' &&
+                  l.detailsJson.contains('"committedTransactions":1'),
+            ),
+            isTrue,
+          );
+
+          // 5. BalanceService matches exact latest statement balances across all 5 accounts again.
+          for (final spec in _goldenSpecs) {
+            final snap = await balanceService.computeAccountSnapshot(
+              accountIds[spec.suffix]!,
+            );
+            expect(snap.currentBalanceMinor, spec.expectedLatestBalanceMinor);
+            expect(snap.reconciliationDifferenceMinor, 0);
+            expect(snap.isReconciled, isTrue);
+          }
+          final totalsAfter = await balanceService.computeTotalsByCurrency(
+            activeOnly: true,
+          );
+          expect(totalsAfter.tryMinor, _expectedCombinedLatestMinor);
+          expect(totalsAfter.usdMinor, 0);
         },
       );
 

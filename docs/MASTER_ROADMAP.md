@@ -1,7 +1,7 @@
-# WhatMash — Master Expansion Roadmap (`v1.0.0` → `v2.1.1`)
+# WhatMash — Master Expansion Roadmap (`v1.0.0` → `v2.1.2`)
 
 **Package:** `com.whatmash.app`  
-**Current Release:** `v2.1.1+8`  
+**Current Release:** `v2.1.2+9`  
 **Current Database Schema:** `v6` (36 tables, additive migrations `v1 → v2 → v3 → v4 → v5 → v6`)  
 **Offline Status:** Core application 100% offline-first; zero cloud backend, zero analytics, zero remote AI APIs.
 
@@ -17,6 +17,7 @@
 | `v2.0.0+6` | v5 (34 tables) | Modules #2–#8: Monthly Budgets, Unified Calendar, Savings Goals, Offline Financial Insights, Receipt & Document Manager, Split Transactions, Monthly Financial Review + Todo weekly stats + Android native camera/thumbnail `FileProvider` + Performance/Memory/Security Audits | **Complete** |
 | `v2.1.0+7` | v6 (36 tables) | Ziraat Bankası XLSX import repair (UTF-8 BOM, implicit cells, Virman pairs, composite dedupe), centralized `BalanceService`, Archive/Restore/Void/Reversal, Secure LAN Diagnostics & Node.js bridge, TRY/USD Exchange Rates (`TCMB`) | **Complete** |
 | `v2.1.1+8` | v6 (36 tables) | Phase 1 Engineering Remediation: transfer approval bypass guard, opening-balance deletion protection & bank reassignment lock, future opening-balance date validation, voided duplicate & SQLite `dedupe_key` release fix, bounded XLSX/PDF/CSV parsers & sequential picker, retryable LAN update state, fail-closed Ed25519 key continuity, live HTTPS server startup verification, encrypted atomic pre-restore safety snapshot | **Complete** |
+| `v2.1.2+9` | v6 (36 tables) | Final Comprehensive QA & System Hardening: Android `PackageInstaller.STATUS_*` mapping (`STATUS_FAILURE_TIMEOUT = 8`), structured `AppDiagnosticError` & `DiagnosticErrorCard`, Dashboard account context & voided-total fix, strict `MoneyFormatter`, `BalanceService` future-dated separation, Red-Team `H1`–`H6`/`M1`–`M6` fixes | **Complete (not hardware-verified)** |
 
 ## Approved Expansion Modules Verification
 

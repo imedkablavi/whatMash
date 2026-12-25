@@ -1,7 +1,7 @@
-# WhatMash — Test Report (`v2.1.1+8`)
+# WhatMash — Test Report (`v2.1.2+9`)
 
 **Date:** 2026-12-25  
-**Version:** `2.1.1+8` (`com.whatmash.app`)  
+**Version:** `2.1.2+9` (`com.whatmash.app`)  
 **Flutter / Dart:** Flutter `3.44.2` (stable) / Dart `3.12.2`  
 **Database Schema:** `v6` (`36` tables)
 
@@ -9,14 +9,24 @@
 
 | Command | Result |
 |---|---|
-| `dart format --output=none --set-exit-if-changed .` | **PASS** — `136 files (0 changed)` |
+| `dart format --output=none --set-exit-if-changed .` | **PASS** — `143 files (0 changed)` |
 | `flutter analyze` | **PASS** — `No issues found! (ran in 2.9s)` |
-| `flutter test -r compact` | **PASS** — **`264 passed, 1 skipped, 0 failed`** (skipped test is opt-in `WHATMASH_LOCAL_ZIRAAT_DIR`) |
+| `flutter test -r compact` | **PASS** — **`359 passed, 1 skipped, 0 failed`** (skipped test is opt-in `WHATMASH_LOCAL_ZIRAAT_DIR`) |
 | `node --test scripts/lan-diagnostics-bridge/test-bridge.mjs` | **PASS** — **`5 passed, 0 failed`** |
 | `node --test scripts/lan-update-server/*.test.mjs` | **PASS** — **`12 passed, 0 failed`** (`6` Ed25519 key continuity + `6` server startup verification) |
-| `./scripts/build-and-publish-lan.sh` | **PASS** — all 7 stages green including live pinned HTTPS verification |
-| `flutter build apk --release` | **PASS** — `build/app/outputs/flutter-apk/app-release.apk` (`84,850,457 bytes` / `84.9 MB`, SHA-256 `827aff673d868558f9a306fd48142df213dcc4a2fbc1af66f3722118581a4ce2`) |
+| `./scripts/build-and-publish-lan.sh --no-server` + live `verify-live-server.mjs` | **PASS** — all 7 build/publish stages + live pinned HTTPS verification |
+| `flutter build apk --release` | **PASS** — `build/app/outputs/flutter-apk/app-release.apk` (`85,211,429 bytes` / `85.2 MB`, SHA-256 `cfaa191feafd46457e4b049888985eda67c1534be178c6351ee4bd9a22b0fb64`) |
 | `apksigner verify --verbose --print-certs` | **PASS** — APK Signature Scheme v2: `true`, 1 signer, cert SHA-256 `2ebe242a500eb752a3f88fbe221540a694a1d1508b61d352ad8607f1bb9ccfc7` |
+
+## Additional Final QA & Hardening Suites (`v2.1.2+9`)
+
+| File | Coverage |
+|---|---|
+| `test/error_taxonomy_and_installer_test.dart` | All 10 Android `PackageInstaller` statuses (`-1..8`, status `8` → `update_install_timeout`), `DiagnosticSanitizer`, `WhatMashErrorLocalizer` AR/TR, `DiagnosticErrorCard` widgets, 9 `ManifestVerifier` version scenarios, `ApkInstallLaunchResult.fromRaw` |
+| `test/money_parsing_and_dashboard_ux_test.dart` | Full strict `MoneyFormatter.parseDetailed()`/`parseToMinor()` matrix, Dashboard quick-action `accountId` propagation for `5001`, explicit selection & stale-ID warning in `TransactionFormScreen` |
+| `test/comprehensive_ledger_and_clean_start_test.dart` | Isolated disk SQLite clean-start, restart persistence, `1,000.00 + 125.50 - 25.25 - 100.00 = 1,000.25 TRY`, edit/void/delete, protected debts, transfers, TRY/USD independence, future-dated separation, cross-surface invariants |
+| `test/fault_injection_qa_test.dart` | Database FK/constraint/rollback/corruption, import malformed/oversized/conflict, backup wrong password/corrupt/schema/attachment/FK rollback |
+| `test/red_team_regression_test.dart` | Red-Team `H2` fail-closed stale/blank installer callback guard, `H6` sanitizer bypasses, `M1` exact integer formatting, `M2` leading-zero thousands guard |
 
 ## Phase 1 Remediation Suites Added / Updated
 
@@ -30,7 +40,7 @@
 | `scripts/lan-update-server/keygen.test.mjs` (`6 passed`) | Clean bootstrap, matching reuse, missing private key, missing public key, mismatched pair, refuse silent trust-root replacement |
 | `scripts/lan-update-server/server-startup.test.mjs` (`6 passed`) | Pinned HTTPS verification & clean shutdown, occupied port, invalid TLS pin, missing APK, tampered manifest, unreachable endpoint |
 
-**Total:** **`264` Dart tests passed, `1` opt-in skipped + `17` Node.js tests passed (`0` failures)**.
+**Total:** **`359` Dart tests passed, `1` opt-in skipped + `17` Node.js tests passed (`0` failures)**.
 
 ## On-Device / Emulator Status
 - **BLOCKED — no physical Android device or emulator attached (`adb devices -l` returned empty).**

@@ -1,14 +1,14 @@
-# WhatMash — Build & Install Guide (`v2.1.1+8`)
+# WhatMash — Build & Install Guide (`v2.1.2+9`)
 
 ## Single Source of Truth — Release APK Artifact
 - **Path:** `build/app/outputs/flutter-apk/app-release.apk`
-- **Published LAN Artifact:** `dist/lan-updates/channels/lan_dev/whatmash-2.1.1+8.apk`
+- **Published LAN Artifact:** `dist/lan-updates/channels/lan_dev/whatmash-2.1.2+9.apk`
 - **Published Manifest:** `dist/lan-updates/channels/lan_dev/manifest.json` (`dbSchemaVersion: 6`, Ed25519-signed & verified)
 - **Package ID:** `com.whatmash.app`
 - **App Name:** `WhatMash`
-- **Version:** `2.1.1` (`versionCode 8`)
-- **Size:** `84,850,457 bytes` (`84.9 MB`)
-- **SHA-256:** `827aff673d868558f9a306fd48142df213dcc4a2fbc1af66f3722118581a4ce2`
+- **Version:** `2.1.2` (`versionCode 9`)
+- **Size:** `85,211,429 bytes` (`85.2 MB`)
+- **SHA-256:** `cfaa191feafd46457e4b049888985eda67c1534be178c6351ee4bd9a22b0fb64`
 - **Signing Certificate SHA-256:** `2ebe242a500eb752a3f88fbe221540a694a1d1508b61d352ad8607f1bb9ccfc7`
 - **Ed25519 Public Key (base64):** `nKg031UBDlIsW9DT5gvYYNrvRQCSBopoV5TpwNwNq6c=`
 - **LAN TLS Cert SHA-256 Pin:** `0e577c4f035c7cf5e24546fc0c501497ecca245d5eb3476989f3e7f991a494b6`

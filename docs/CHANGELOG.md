@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.2+9 — 2026-12-25
+### Fixed & Hardened (Final Comprehensive QA & Red-Team Review)
+- **Android PackageInstaller Status Mapping (Code `8` = `STATUS_FAILURE_TIMEOUT`):** Replaced raw boolean launch results and numeric `"8"` error codes with typed `ApkInstallLaunchResult`, canonical app-sandbox checks, per-session `PendingIntent` correlation, `UPSIDE_DOWN_CAKE` SDK-guarded `PackageInstaller.STATUS_*` mapping, bounded FIFO event buffering in `MainActivity.kt` (cleared on `cleanUpFlutterEngine`), fail-closed `_isStaleInstallEvent()`, bounded installer timeout timer, and `DiagnosticErrorCard`.
+- **Structured Error & Diagnostics Taxonomy (`diagnostic_error.dart`, `diagnostic_error_card.dart`):** Canonical `WhatMashErrorCodes`, `DiagnosticSanitizer` (redacting URL userinfo, `Basic`/`Token`/`Cookie`/`X-API-Key`, JSON-quoted secrets, JWTs, emails, Turkish/generic IBANs, Luhn/grouped 13–19 digit cards preserving `WM-` IDs, stack frames, and app-private paths), and localized AR/TR UI.
+- **Dashboard Account Context & Explicit Selection (`dashboard_screen.dart`, `transaction_form_screen.dart`, `transfer_form_screen.dart`):** Quick actions propagate `filter.accountId`; removed silent first-account fallback; added stale-ID warning banner and Bank · Account · Masked · Currency confirmation card; excluded `tx.isVoided` from Dashboard period totals and `_buildMonthlyTrend` (Red-Team `H1`).
+- **Strict Money Parsing & Pure-Integer Formatting (`currency.dart`):** `parseDetailed()`/`parseToMinor()` reject ambiguous single-separator 3-digit inputs (`1,250`/`1.250`), leading-zero thousands (`0.123`), and excess precision (`12.3456`) by default; `format()` avoids IEEE-754 double precision loss.
+- **Future-Dated Balance Separation (`balance_service.dart`):** Separated post-cutoff entries into `futureScheduledDeltaMinor` / `projectedBalanceMinor` with UTC-to-local normalization.
+- **Statement Import Hardening (`statement_import_service.dart`):** Extended `_ensureBatchEditable` across all row-mutation methods and `confirmExceptionalOverride`, blocked `applyInferredOpeningBalanceIfConfirmed` on cancelled/rolled-back batches, hardened `linkUnmatchedTransfer`, and added per-row currency checks in `commitBatch()`.
+- **Expanded QA Suites & Reports:** Added `error_taxonomy_and_installer_test.dart`, `money_parsing_and_dashboard_ux_test.dart`, `comprehensive_ledger_and_clean_start_test.dart`, `fault_injection_qa_test.dart`, `red_team_regression_test.dart`, plus `QA_COMPREHENSIVE_REPORT.md`, `ERROR_CATALOG.md`, `LAN_UPDATE_TROUBLESHOOTING.md`, and `FINANCIAL_INTEGRITY_TEST_MATRIX.md`.
+
 ## 2.1.1+8 — 2026-12-25
 ### Fixed (Phase 1 Engineering Remediation — Issue #1)
 - **Internal Transfer Approval Bypass (`statement_import_service.dart`):** `commitBatch()` now requires BOTH legs of a `matched_pair` to be explicitly approved, non-excluded, non-reversal, duplicate-resolved, mutually matched, still classified as `internal_transfer`, on valid non-conflicting distinct accounts with matching currency, opposite direction, equal positive amount, and `<= 2` day date difference. Skips safely with audit reason on failure.
