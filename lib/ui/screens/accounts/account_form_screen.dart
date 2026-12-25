@@ -34,6 +34,7 @@ class _AccountFormScreenState extends ConsumerState<AccountFormScreen> {
   String _openingBalanceSource = 'manual';
   bool _isActive = true;
   bool _currencyLocked = false;
+  bool _bankLocked = false;
   bool _loading = true;
   bool _saving = false;
   List<Bank> _banks = const [];
@@ -83,6 +84,7 @@ class _AccountFormScreenState extends ConsumerState<AccountFormScreen> {
         _isActive = account.isActive;
 
         _currencyLocked = await bankRepo.hasCurrencyLockedRecords(account.id);
+        _bankLocked = await bankRepo.hasFinancialHistory(account.id);
       }
     } else {
       if (widget.initialBankId != null &&
@@ -112,12 +114,20 @@ class _AccountFormScreenState extends ConsumerState<AccountFormScreen> {
 
   Future<void> _pickOpeningBalanceDate() async {
     final now = DateTime.now();
-    final initial = _openingBalanceDate ?? now;
+    final today = DateTime(now.year, now.month, now.day);
+    final rawInitial = _openingBalanceDate != null
+        ? DateTime(
+            _openingBalanceDate!.year,
+            _openingBalanceDate!.month,
+            _openingBalanceDate!.day,
+          )
+        : today;
+    final initial = rawInitial.isAfter(today) ? today : rawInitial;
     final picked = await showDatePicker(
       context: context,
       initialDate: initial,
       firstDate: DateTime(2000),
-      lastDate: DateTime(now.year + 5, 12, 31),
+      lastDate: today,
     );
     if (picked != null && mounted) {
       setState(() => _openingBalanceDate = picked);
@@ -146,6 +156,22 @@ class _AccountFormScreenState extends ConsumerState<AccountFormScreen> {
       return;
     }
 
+    if (_openingBalanceDate != null) {
+      final now = DateTime.now();
+      final today = DateTime(now.year, now.month, now.day);
+      final effectiveDay = DateTime(
+        _openingBalanceDate!.year,
+        _openingBalanceDate!.month,
+        _openingBalanceDate!.day,
+      );
+      if (effectiveDay.isAfter(today)) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(l10n.tr('futureOpeningBalanceDateError'))),
+        );
+        return;
+      }
+    }
+
     setState(() => _saving = true);
     try {
       final repo = ref.read(bankAccountRepoProvider);
@@ -154,7 +180,7 @@ class _AccountFormScreenState extends ConsumerState<AccountFormScreen> {
         final identifier = _identifierCtrl.text.trim();
         await repo.updateAccount(
           id: widget.accountId!,
-          bankId: _bankId,
+          bankId: _bankLocked ? null : _bankId,
           name: _nameCtrl.text.trim(),
           accountType: _accountType,
           currency: _currencyLocked ? null : _currency,
@@ -177,26 +203,19 @@ class _AccountFormScreenState extends ConsumerState<AccountFormScreen> {
       } else {
         final masked = _maskedNumberCtrl.text.trim();
         final identifier = _identifierCtrl.text.trim();
-        final createdId = await repo.createAccount(
+        await repo.createAccount(
           bankId: _bankId!,
           name: _nameCtrl.text.trim(),
           accountType: _accountType,
           currency: _currency,
           openingBalanceMinor: openingMinor,
+          openingBalanceDate: _openingBalanceDate,
+          openingBalanceSource: _openingBalanceSource,
           maskedAccountNumber: masked.isEmpty ? null : masked,
           accountIdentifier: identifier.isEmpty ? null : identifier,
           description: _descCtrl.text.trim(),
           isActive: _isActive,
         );
-        if (_openingBalanceDate != null || _openingBalanceSource != 'manual') {
-          await repo.updateOpeningBalance(
-            accountId: createdId,
-            openingBalanceMinor: openingMinor,
-            openingBalanceDate: _openingBalanceDate,
-            clearOpeningBalanceDate: _openingBalanceDate == null,
-            source: _openingBalanceSource,
-          );
-        }
       }
       if (!mounted) return;
       context.pop();
@@ -207,9 +226,16 @@ class _AccountFormScreenState extends ConsumerState<AccountFormScreen> {
       ).showSnackBar(SnackBar(content: Text(l10n.tr('currencyMismatch'))));
     } on AppException catch (e) {
       if (!mounted) return;
+      final message = switch (e.code) {
+        'future_opening_balance_date' => l10n.tr(
+          'futureOpeningBalanceDateError',
+        ),
+        'account_bank_locked' => l10n.tr('bankLockedNote'),
+        _ => e.message,
+      };
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text(e.message)));
+      ).showSnackBar(SnackBar(content: Text(message)));
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(
@@ -276,10 +302,21 @@ class _AccountFormScreenState extends ConsumerState<AccountFormScreen> {
                           child: Text(bank.name),
                         ),
                     ],
-                    onChanged: (v) => setState(() => _bankId = v),
+                    onChanged: _bankLocked
+                        ? null
+                        : (v) => setState(() => _bankId = v),
                     validator: (v) =>
                         v == null ? l10n.tr('requiredField') : null,
                   ),
+                  if (_bankLocked) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      l10n.tr('bankLockedNote'),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 14),
                   TextFormField(
                     controller: _nameCtrl,

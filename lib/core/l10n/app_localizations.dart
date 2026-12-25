@@ -890,6 +890,23 @@ class AppLocalizations {
         'لا يوجد سعر صرف محفوظ بعد. حدّث من TCMB أو أدخل سعراً يدوياً.',
     'exchangeRateAccountingNote':
         'التحويل معلوماتي فقط ولا يغيّر أرصدة الحسابات أو مبالغ المعاملات التاريخية.',
+    // Phase 1 Financial Integrity & Security
+    'bankLockedNote':
+        'لا يمكن تغيير البنك بعد وجود سجل مالي للحساب. يمكنك أرشفته أو استعادته بدلاً من ذلك.',
+    'futureOpeningBalanceDateError':
+        'لا يمكن أن يكون تاريخ سريان الرصيد الافتتاحي في المستقبل.',
+    'linkedRecordsCount': 'السجلات المرتبطة',
+    'deleteBlockedHasRecords':
+        'لا يمكن حذف هذا الحساب لوجود سجلات مالية مرتبطة به. يُوصى بأرشفته لحفظ السجل والتقارير.',
+    'deleteBlockedOpeningBalance':
+        'لا يمكن حذف هذا الحساب لوجود رصيد افتتاحي محمي أو رصيد غير صفري. يُوصى بأرشفته لحفظ دقة الدفتر المالي.',
+    'deletionAllowedHint':
+        'الحساب فارغ تماماً بدون سجلات أو رصيد افتتاحي؛ يمكن حذفه بأمان.',
+    'safetyBackupEncrypted': 'نسخة الأمان مشفرة (AES-256-GCM)',
+    'safetyBackupLegacyPlaintext': 'نسخة أمان قديمة غير مشفرة (.json)',
+    'statementFileTooLarge':
+        'تجاوز الملف الحد الأقصى المسموح به (20 ميجابايت).',
+    'statementFileUnavailable': 'تعذر قراءة الملف المحدد أو مساره غير متاح.',
   };
 
   static const Map<String, String> _tr = {
@@ -1752,6 +1769,24 @@ class AppLocalizations {
         'Henüz kayıtlı kur yok. TCMB’den güncelleyin veya manuel kur girin.',
     'exchangeRateAccountingNote':
         'Dönüşüm yalnızca bilgi amaçlıdır; hesap bakiyelerini veya geçmiş işlem tutarlarını değiştirmez.',
+    // Phase 1 Financial Integrity & Security
+    'bankLockedNote':
+        'Hesapta finansal geçmiş oluştuktan sonra banka değiştirilemez. Bunun yerine hesabı arşivleyebilir veya geri yükleyebilirsiniz.',
+    'futureOpeningBalanceDateError':
+        'Açılış bakiyesi geçerlilik tarihi gelecekte olamaz.',
+    'linkedRecordsCount': 'Bağlı Kayıtlar',
+    'deleteBlockedHasRecords':
+        'Bu hesapta bağlı finansal kayıtlar bulunduğu için silinemez. Geçmişi ve raporları korumak için arşivlemeniz önerilir.',
+    'deleteBlockedOpeningBalance':
+        'Bu hesapta korumalı açılış bakiyesi veya sıfır olmayan bakiye bulunduğu için silinemez. Defter doğruluğunu korumak için arşivlemeniz önerilir.',
+    'deletionAllowedHint':
+        'Hesapta hiçbir kayıt veya açılış bakiyesi yok; güvenle silinebilir.',
+    'safetyBackupEncrypted': 'Güvenlik yedeği şifreli (AES-256-GCM)',
+    'safetyBackupLegacyPlaintext': 'Eski düz metin güvenlik yedeği (.json)',
+    'statementFileTooLarge':
+        'Dosya izin verilen maksimum boyutu (20 MB) aşıyor.',
+    'statementFileUnavailable':
+        'Seçilen dosya okunamadı veya yolu kullanılamıyor.',
   };
 }
 
