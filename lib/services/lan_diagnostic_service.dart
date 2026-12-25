@@ -86,7 +86,7 @@ class LanDiagnosticService {
   final int _maxRequestsPerWindow;
   final Duration _rateLimitWindow;
 
-  static const String defaultAppVersion = '2.1.0+7';
+  static const String defaultAppVersion = '2.1.2+9';
   static const int defaultMaxRequestsPerWindow = 60;
   static const Duration defaultRateLimitWindow = Duration(seconds: 60);
   static const int _maxPairAttemptsPerWindow = 10;
