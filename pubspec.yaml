@@ -1,7 +1,7 @@
 name: whatmash
 description: "WhatMash — Offline-first personal finance and debt manager for Android."
 publish_to: 'none'
-version: 2.1.0+7
+version: 2.1.1+8
 
 environment:
   sdk: ^3.12.2

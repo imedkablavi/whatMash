@@ -23,6 +23,7 @@ class BackupRestoreScreen extends ConsumerStatefulWidget {
 class _BackupRestoreScreenState extends ConsumerState<BackupRestoreScreen> {
   bool _busy = false;
   bool _hasSafetyBackup = false;
+  bool _safetyBackupIsEncrypted = false;
 
   @override
   void initState() {
@@ -33,7 +34,10 @@ class _BackupRestoreScreenState extends ConsumerState<BackupRestoreScreen> {
   Future<void> _checkSafetyBackup() async {
     final file = await ref.read(backupServiceProvider).getSafetyBackupFile();
     if (!mounted) return;
-    setState(() => _hasSafetyBackup = file != null);
+    setState(() {
+      _hasSafetyBackup = file != null;
+      _safetyBackupIsEncrypted = file != null && file.path.endsWith('.enc');
+    });
   }
 
   Future<String?> _promptPassword({required bool isExport}) async {
@@ -183,7 +187,7 @@ class _BackupRestoreScreenState extends ConsumerState<BackupRestoreScreen> {
       try {
         final docsDir = await getApplicationDocumentsDirectory();
         safetyFile = File(
-          p.join(docsDir.path, 'whatmash_pre_restore_safety.json'),
+          p.join(docsDir.path, BackupService.safetyBackupFileName),
         );
       } catch (_) {}
 
@@ -236,6 +240,7 @@ class _BackupRestoreScreenState extends ConsumerState<BackupRestoreScreen> {
     setState(() => _busy = true);
     try {
       await ref.read(backupServiceProvider).restoreSafetyBackup();
+      await _checkSafetyBackup();
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
@@ -245,6 +250,60 @@ class _BackupRestoreScreenState extends ConsumerState<BackupRestoreScreen> {
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(SnackBar(content: Text(e.message)));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('${l10n.tr('error')}: $e')));
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _deleteSafety() async {
+    final l10n = AppLocalizations.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(l10n.tr('confirmDeleteTitle')),
+        content: Text(l10n.tr('confirmDeleteMessage')),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: Text(l10n.tr('cancel')),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: WhatMashColors.expenseFor(
+                Theme.of(ctx).brightness,
+              ),
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(l10n.tr('delete')),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _busy = true);
+    try {
+      await ref.read(backupServiceProvider).deleteSafetyBackup();
+      await _checkSafetyBackup();
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(l10n.tr('success'))));
+    } on AppException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(e.message)));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('${l10n.tr('error')}: $e')));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -333,7 +392,48 @@ class _BackupRestoreScreenState extends ConsumerState<BackupRestoreScreen> {
                     label: Text(l10n.tr('importBackup')),
                   ),
                   if (_hasSafetyBackup) ...[
-                    const SizedBox(height: 10),
+                    const SizedBox(height: 12),
+                    Row(
+                      children: [
+                        Icon(
+                          _safetyBackupIsEncrypted
+                              ? Icons.lock_outline_rounded
+                              : Icons.warning_amber_rounded,
+                          size: 16,
+                          color: _safetyBackupIsEncrypted
+                              ? theme.colorScheme.primary
+                              : WhatMashColors.expenseFor(theme.brightness),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            _safetyBackupIsEncrypted
+                                ? (l10n.isTurkish
+                                      ? 'Güvenlik yedeği şifreli (AES-256-GCM)'
+                                      : 'نسخة الأمان مشفرة (AES-256-GCM)')
+                                : (l10n.isTurkish
+                                      ? 'Eski düz metin güvenlik yedeği (.json)'
+                                      : 'نسخة أمان قديمة غير مشفرة (.json)'),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: _safetyBackupIsEncrypted
+                                  ? theme.colorScheme.primary
+                                  : WhatMashColors.expenseFor(theme.brightness),
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: l10n.tr('delete'),
+                          visualDensity: VisualDensity.compact,
+                          onPressed: _busy ? null : _deleteSafety,
+                          icon: Icon(
+                            Icons.delete_outline_rounded,
+                            size: 20,
+                            color: WhatMashColors.expenseFor(theme.brightness),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
                     OutlinedButton.icon(
                       onPressed: _busy ? null : _restoreSafety,
                       icon: const Icon(Icons.restore_rounded),
