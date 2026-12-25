@@ -601,6 +601,17 @@ class AppLocalizations {
         'يتم حفظ جميع الصفوف المعتمدة في عملية SQLite واحدة؛ أي خطأ يتراجع عن الدفعة بالكامل دون المساس ببياناتك السابقة.',
     'batchCommittedSuccess':
         'تم استيراد الدفعة بنجاح مع الحفاظ على جميع السجلات السابقة',
+    'currentAsOfNow': 'الآن',
+    'periodEndBalance': 'رصيد نهاية الفترة',
+    'excludedFromTotals': 'مستبعد من الرصيد المتاح',
+    'inactiveAndArchivedSection': 'حسابات غير نشطة / مؤرشفة',
+    'unresolvedTransfersBlockTitle': 'تحويلات داخلية غير محسومة',
+    'unresolvedTransfersBlockMessage':
+        'يجب ربط أو إعادة تصنيف أو استبعاد {count} تحويل داخلي غير محسوم قبل اعتماد الدفعة.',
+    'pendingRowsBlockMessage':
+        'يجب الموافقة على أو استبعاد {count} صف قيد المراجعة قبل اعتماد الدفعة.',
+    'legacyCommittedUnmatchedHint':
+        'تنتمي هذه العملية إلى دفعة مُعتمدة سابقاً؛ افتح تفاصيل الدفعة لمراجعتها.',
     'auditLogTitle': 'سجل التدقيق',
     'clsIncome': 'دخل',
     'clsExpense': 'مصروف',
@@ -890,6 +901,30 @@ class AppLocalizations {
         'لا يوجد سعر صرف محفوظ بعد. حدّث من TCMB أو أدخل سعراً يدوياً.',
     'exchangeRateAccountingNote':
         'التحويل معلوماتي فقط ولا يغيّر أرصدة الحسابات أو مبالغ المعاملات التاريخية.',
+    // Phase 1 Financial Integrity & Security
+    'bankLockedNote':
+        'لا يمكن تغيير البنك بعد وجود سجل مالي للحساب. يمكنك أرشفته أو استعادته بدلاً من ذلك.',
+    'futureOpeningBalanceDateError':
+        'لا يمكن أن يكون تاريخ سريان الرصيد الافتتاحي في المستقبل.',
+    'linkedRecordsCount': 'السجلات المرتبطة',
+    'deleteBlockedHasRecords':
+        'لا يمكن حذف هذا الحساب لوجود سجلات مالية مرتبطة به. يُوصى بأرشفته لحفظ السجل والتقارير.',
+    'deleteBlockedOpeningBalance':
+        'لا يمكن حذف هذا الحساب لوجود رصيد افتتاحي محمي أو رصيد غير صفري. يُوصى بأرشفته لحفظ دقة الدفتر المالي.',
+    'deletionAllowedHint':
+        'الحساب فارغ تماماً بدون سجلات أو رصيد افتتاحي؛ يمكن حذفه بأمان.',
+    'safetyBackupEncrypted': 'نسخة الأمان مشفرة (AES-256-GCM)',
+    'safetyBackupLegacyPlaintext': 'نسخة أمان قديمة غير مشفرة (.json)',
+    'statementFileTooLarge':
+        'تجاوز الملف الحد الأقصى المسموح به (20 ميجابايت).',
+    'statementFileUnavailable': 'تعذر قراءة الملف المحدد أو مساره غير متاح.',
+    'transactionAccountNotFoundWarning':
+        'الحساب المحدد مسبقاً غير موجود أو تم أرشفته. يرجى اختيار حساب نشط يدوياً قبل الحفظ.',
+    'transferSourceAccountNotFoundWarning':
+        'حساب المصدر المحدد مسبقاً غير موجود أو تم أرشفته. يرجى اختيار حساب مصدر نشط يدوياً.',
+    'invalidOrAmbiguousAmount':
+        'تنسيق المبلغ غير صالح أو غير واضح. تحقق من الفواصل العشرية والحد الأقصى لخانتين عشريتين.',
+    'accountArchivedError': 'لا يمكن استخدام حساب مؤرشف. يرجى اختيار حساب نشط.',
   };
 
   static const Map<String, String> _tr = {
@@ -1459,6 +1494,17 @@ class AppLocalizations {
         'Onaylanan tüm satırlar tek bir SQLite işleminde kaydedilir; hata olursa mevcut veriler etkilenmeden geri alınır.',
     'batchCommittedSuccess':
         'Ekstre paketi mevcut veriler korunarak başarıyla aktarıldı',
+    'currentAsOfNow': 'Şu an',
+    'periodEndBalance': 'Dönem Sonu Bakiyesi',
+    'excludedFromTotals': 'Kullanılabilir bakiyeye dahil değil',
+    'inactiveAndArchivedSection': 'Pasif / Arşivlenmiş Hesaplar',
+    'unresolvedTransfersBlockTitle': 'Çözülmemiş İç Transferler',
+    'unresolvedTransfersBlockMessage':
+        'Paketi içe aktarmadan önce {count} çözülmemiş iç transfer satırını bağlayın, yeniden sınıflandırın veya hariç tutun.',
+    'pendingRowsBlockMessage':
+        'Paketi içe aktarmadan önce inceleme bekleyen {count} satırı onaylayın veya hariç tutun.',
+    'legacyCommittedUnmatchedHint':
+        'Bu kayıt daha önce tamamlanmış bir pakete ait; incelemek için paket ayrıntılarını açın.',
     'auditLogTitle': 'Denetim Günlüğü',
     'clsIncome': 'Gelir',
     'clsExpense': 'Gider',
@@ -1752,6 +1798,32 @@ class AppLocalizations {
         'Henüz kayıtlı kur yok. TCMB’den güncelleyin veya manuel kur girin.',
     'exchangeRateAccountingNote':
         'Dönüşüm yalnızca bilgi amaçlıdır; hesap bakiyelerini veya geçmiş işlem tutarlarını değiştirmez.',
+    // Phase 1 Financial Integrity & Security
+    'bankLockedNote':
+        'Hesapta finansal geçmiş oluştuktan sonra banka değiştirilemez. Bunun yerine hesabı arşivleyebilir veya geri yükleyebilirsiniz.',
+    'futureOpeningBalanceDateError':
+        'Açılış bakiyesi geçerlilik tarihi gelecekte olamaz.',
+    'linkedRecordsCount': 'Bağlı Kayıtlar',
+    'deleteBlockedHasRecords':
+        'Bu hesapta bağlı finansal kayıtlar bulunduğu için silinemez. Geçmişi ve raporları korumak için arşivlemeniz önerilir.',
+    'deleteBlockedOpeningBalance':
+        'Bu hesapta korumalı açılış bakiyesi veya sıfır olmayan bakiye bulunduğu için silinemez. Defter doğruluğunu korumak için arşivlemeniz önerilir.',
+    'deletionAllowedHint':
+        'Hesapta hiçbir kayıt veya açılış bakiyesi yok; güvenle silinebilir.',
+    'safetyBackupEncrypted': 'Güvenlik yedeği şifreli (AES-256-GCM)',
+    'safetyBackupLegacyPlaintext': 'Eski düz metin güvenlik yedeği (.json)',
+    'statementFileTooLarge':
+        'Dosya izin verilen maksimum boyutu (20 MB) aşıyor.',
+    'statementFileUnavailable':
+        'Seçilen dosya okunamadı veya yolu kullanılamıyor.',
+    'transactionAccountNotFoundWarning':
+        'Önceden seçilen hesap bulunamadı veya arşivlenmiş. Lütfen kaydetmeden önce aktif bir hesap seçin.',
+    'transferSourceAccountNotFoundWarning':
+        'Önceden seçilen kaynak hesap bulunamadı veya arşivlenmiş. Lütfen aktif bir kaynak hesap seçin.',
+    'invalidOrAmbiguousAmount':
+        'Geçersiz veya belirsiz tutar biçimi. Ondalık ayırıcıları ve en fazla iki ondalık basamağı kontrol edin.',
+    'accountArchivedError':
+        'Arşivlenmiş bir hesap kullanılamaz. Lütfen aktif bir hesap seçin.',
   };
 }
 

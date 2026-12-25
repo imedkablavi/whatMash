@@ -131,11 +131,15 @@ class AccountDetailScreen extends ConsumerWidget {
                       try {
                         await bankRepo.deleteAccount(accountId);
                         if (context.mounted) context.pop();
-                      } on ProtectedEntityException {
+                      } on ProtectedEntityException catch (e) {
                         if (!context.mounted) return;
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
-                            content: Text(l10n.tr('protectedEntityDelete')),
+                            content: Text(
+                              e.code == 'account_has_opening_balance'
+                                  ? l10n.tr('deleteBlockedOpeningBalance')
+                                  : l10n.tr('protectedEntityDelete'),
+                            ),
                           ),
                         );
                       }
@@ -625,6 +629,7 @@ Future<String?> _showDeletionImpactDialog(
   final l10n = AppLocalizations.of(context);
   final theme = Theme.of(context);
   final b = theme.brightness;
+  final df = intl.DateFormat('dd/MM/yyyy');
 
   final rows = <(String, int)>[
     if (impact.transactions > 0) (l10n.tr('transactions'), impact.transactions),
@@ -643,6 +648,8 @@ Future<String?> _showDeletionImpactDialog(
       (l10n.tr('statementImportTitle'), impact.statementImportFiles),
   ];
 
+  final isBlocked = !impact.canDelete;
+
   return showDialog<String>(
     context: context,
     builder: (ctx) => AlertDialog(
@@ -652,6 +659,47 @@ Future<String?> _showDeletionImpactDialog(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    l10n.tr('openingBalance'),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                MoneyText(
+                  amountMinor: impact.openingBalanceMinor,
+                  currency: currency,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+            if (impact.openingBalanceDate != null) ...[
+              const SizedBox(height: 6),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      l10n.tr('openingBalanceDate'),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    df.format(impact.openingBalanceDate!),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 6),
             Row(
               children: [
                 Expanded(
@@ -671,8 +719,27 @@ Future<String?> _showDeletionImpactDialog(
                 ),
               ],
             ),
+            const Divider(height: 18),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    l10n.tr('linkedRecordsCount'),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                Text(
+                  '${impact.totalRecords}',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ],
+            ),
             if (rows.isNotEmpty) ...[
-              const Divider(height: 18),
+              const SizedBox(height: 6),
               for (final (label, count) in rows)
                 Padding(
                   padding: const EdgeInsetsDirectional.symmetric(vertical: 2),
@@ -691,7 +758,7 @@ Future<String?> _showDeletionImpactDialog(
                   ),
                 ),
             ],
-            if (impact.hasDependencies) ...[
+            if (isBlocked) ...[
               const SizedBox(height: 12),
               Container(
                 width: double.infinity,
@@ -713,11 +780,25 @@ Future<String?> _showDeletionImpactDialog(
                     ),
                     const SizedBox(width: 8),
                     Expanded(
-                      child: Text(
-                        l10n.tr('archiveAccountHint'),
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            impact.hasDependencies
+                                ? l10n.tr('deleteBlockedHasRecords')
+                                : l10n.tr('deleteBlockedOpeningBalance'),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            l10n.tr('archiveAccountHint'),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
@@ -726,7 +807,7 @@ Future<String?> _showDeletionImpactDialog(
             ] else ...[
               const SizedBox(height: 12),
               Text(
-                l10n.tr('confirmDeleteMessage'),
+                l10n.tr('deletionAllowedHint'),
                 style: theme.textTheme.bodySmall?.copyWith(
                   color: theme.colorScheme.onSurfaceVariant,
                 ),
@@ -740,7 +821,7 @@ Future<String?> _showDeletionImpactDialog(
           onPressed: () => Navigator.of(ctx).pop(),
           child: Text(l10n.tr('cancel')),
         ),
-        if (impact.hasDependencies)
+        if (isBlocked)
           FilledButton.icon(
             onPressed: () => Navigator.of(ctx).pop('archive'),
             icon: const Icon(Icons.archive_outlined, size: 18),

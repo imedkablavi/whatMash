@@ -114,7 +114,7 @@ class StatementDuplicateDetector {
     List<Transfer> existingTransfers = const [],
   }) {
     final accountTxs = existingTransactions
-        .where((t) => t.accountId == accountId)
+        .where((t) => t.accountId == accountId && !t.isVoided)
         .toList();
 
     final accountTransfers = existingTransfers

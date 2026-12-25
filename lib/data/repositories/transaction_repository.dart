@@ -414,6 +414,11 @@ class TransactionRepository {
           isVoided: const Value(true),
           voidedAt: Value(now),
           voidReason: Value(trimmedReason),
+          // Release the unique dedupeKey slot while keeping the original key
+          // traceable so a legitimate re-import is never blocked at SQL level.
+          dedupeKey: existing.dedupeKey != null
+              ? Value('${existing.dedupeKey}__voided_${existing.id}')
+              : const Value.absent(),
           updatedAt: Value(now),
         ),
       );

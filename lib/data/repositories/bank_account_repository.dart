@@ -19,6 +19,9 @@ class AccountDeletionImpact {
     required this.savingsGoals,
     required this.statementImportFiles,
     required this.currentBalanceMinor,
+    required this.openingBalanceMinor,
+    this.openingBalanceDate,
+    this.openingBalanceSource = 'manual',
   });
 
   final int transactions;
@@ -31,6 +34,9 @@ class AccountDeletionImpact {
   final int savingsGoals;
   final int statementImportFiles;
   final int currentBalanceMinor;
+  final int openingBalanceMinor;
+  final DateTime? openingBalanceDate;
+  final String openingBalanceSource;
 
   int get totalRecords =>
       transactions +
@@ -44,7 +50,14 @@ class AccountDeletionImpact {
       statementImportFiles;
 
   bool get hasDependencies => totalRecords > 0;
-  bool get canDelete => !hasDependencies;
+  bool get hasProtectedOpeningBalance =>
+      openingBalanceMinor != 0 ||
+      openingBalanceDate != null ||
+      openingBalanceSource != 'manual';
+  bool get hasFinancialData =>
+      hasDependencies || hasProtectedOpeningBalance || currentBalanceMinor != 0;
+  bool get canDelete => !hasFinancialData;
+  bool get archiveRecommended => hasFinancialData;
 }
 
 class AccountWithBalance {
@@ -66,11 +79,22 @@ class BankWithAccounts {
     required this.bank,
     required this.accounts,
     required this.totals,
+    this.activeAccounts = const [],
+    this.inactiveOrArchivedAccounts = const [],
+    this.allAccountsTotals = const CurrencyTotals(),
   });
 
   final Bank bank;
   final List<AccountWithBalance> accounts;
+
+  /// Sum of [activeAccounts] (`isActive && !isArchived`) only.
   final CurrencyTotals totals;
+
+  final List<AccountWithBalance> activeAccounts;
+  final List<AccountWithBalance> inactiveOrArchivedAccounts;
+
+  /// Informational sum of all accounts under this bank (including inactive/archived).
+  final CurrencyTotals allAccountsTotals;
 }
 
 class BankAccountRepository {
@@ -232,10 +256,13 @@ class BankAccountRepository {
       )..where((a) => a.bankId.equals(id))).get();
 
       for (final account in bankAccounts) {
-        final hasDeps = await _accountHasDependencies(account.id);
-        if (hasDeps) {
+        final impact = await getAccountDeletionImpact(account.id);
+        if (!impact.canDelete) {
+          final reason = impact.hasDependencies
+              ? 'has financial records'
+              : 'has a protected opening balance or non-zero balance';
           throw ProtectedEntityException(
-            'Cannot delete bank "${existing.name}" because account "${account.name}" has financial records. Deactivate it instead.',
+            'Cannot delete bank "${existing.name}" because account "${account.name}" $reason. Deactivate or archive it instead.',
             code: 'bank_has_records',
           );
         }
@@ -312,6 +339,8 @@ class BankAccountRepository {
     required CurrencyCode currency,
     String accountType = 'current',
     int openingBalanceMinor = 0,
+    DateTime? openingBalanceDate,
+    String openingBalanceSource = 'manual',
     String? maskedAccountNumber,
     String? accountIdentifier,
     String? description,
@@ -324,6 +353,12 @@ class BankAccountRepository {
     if (!_validAccountTypes.contains(accountType)) {
       throw ValidationException('Invalid account type: $accountType');
     }
+    if (!_validOpeningBalanceSources.contains(openingBalanceSource)) {
+      throw ValidationException(
+        'Invalid opening balance source: $openingBalanceSource',
+      );
+    }
+    _validateOpeningBalanceDate(openingBalanceDate);
 
     final bank = await getBankById(bankId);
     if (bank == null) {
@@ -340,6 +375,8 @@ class BankAccountRepository {
             accountType: Value(accountType),
             currency: currency.code,
             openingBalanceMinor: Value(openingBalanceMinor),
+            openingBalanceDate: Value(openingBalanceDate),
+            openingBalanceSource: Value(openingBalanceSource),
             maskedAccountNumber: Value(_normalizeNullable(maskedAccountNumber)),
             accountIdentifier: Value(_normalizeNullable(accountIdentifier)),
             description: Value(_normalizeNullable(description)),
@@ -375,6 +412,12 @@ class BankAccountRepository {
         final bank = await getBankById(bankId);
         if (bank == null) {
           throw ValidationException('Bank not found (id=$bankId).');
+        }
+        if (bankId != existing.bankId && await _accountHasDependencies(id)) {
+          throw const ProtectedEntityException(
+            'Cannot reassign an account to another bank after it has financial history. Archive it instead.',
+            code: 'account_bank_locked',
+          );
         }
       }
 
@@ -474,6 +517,9 @@ class BankAccountRepository {
     if (!_validOpeningBalanceSources.contains(source)) {
       throw ValidationException('Invalid opening balance source: $source');
     }
+    if (!clearOpeningBalanceDate) {
+      _validateOpeningBalanceDate(openingBalanceDate);
+    }
 
     final existing = await getAccountById(accountId);
     if (existing == null) {
@@ -498,6 +544,10 @@ class BankAccountRepository {
 
   Future<bool> hasCurrencyLockedRecords(int accountId) {
     return _accountHasCurrencyLockedRecords(accountId);
+  }
+
+  Future<bool> hasFinancialHistory(int accountId) {
+    return _accountHasDependencies(accountId);
   }
 
   Future<AccountDeletionImpact> getAccountDeletionImpact(int accountId) async {
@@ -563,6 +613,9 @@ class BankAccountRepository {
       savingsGoals: savingsGoalCount,
       statementImportFiles: statementImportFileCount,
       currentBalanceMinor: snapshot.currentBalanceMinor,
+      openingBalanceMinor: snapshot.account.openingBalanceMinor,
+      openingBalanceDate: snapshot.account.openingBalanceDate,
+      openingBalanceSource: snapshot.account.openingBalanceSource,
     );
   }
 
@@ -573,11 +626,15 @@ class BankAccountRepository {
         throw ValidationException('Account not found (id=$id).');
       }
 
-      final hasDeps = await _accountHasDependencies(id);
-      if (hasDeps) {
+      final impact = await getAccountDeletionImpact(id);
+      if (!impact.canDelete) {
         throw ProtectedEntityException(
-          'Cannot delete account "${existing.name}" because it has linked transactions, transfers, debts, debt payments, recurring rules, subscriptions, budgets, savings goals, or statement imports. Archive or deactivate it instead.',
-          code: 'account_has_records',
+          impact.hasDependencies
+              ? 'Cannot delete account "${existing.name}" because it has linked transactions, transfers, debts, debt payments, recurring rules, subscriptions, budgets, savings goals, or statement imports. Archive or deactivate it instead.'
+              : 'Cannot delete account "${existing.name}" because it has a protected opening balance or non-zero balance. Archive or deactivate it instead.',
+          code: impact.hasDependencies
+              ? 'account_has_records'
+              : 'account_has_opening_balance',
         );
       }
 
@@ -649,12 +706,31 @@ class BankAccountRepository {
       for (final bank in sortedBanks) {
         if (activeOnly && !bank.isActive) continue;
         final bankAccts = accountsByBank[bank.id] ?? const [];
-        var totals = const CurrencyTotals();
+        final activeAccts = <AccountWithBalance>[];
+        final excludedAccts = <AccountWithBalance>[];
+        var activeTotals = const CurrencyTotals();
+        var allTotals = const CurrencyTotals();
         for (final acct in bankAccts) {
-          totals = totals.add(acct.currency, acct.currentBalanceMinor);
+          allTotals = allTotals.add(acct.currency, acct.currentBalanceMinor);
+          if (BalanceService.isActiveNonArchivedAccount(acct.account)) {
+            activeAccts.add(acct);
+            activeTotals = activeTotals.add(
+              acct.currency,
+              acct.currentBalanceMinor,
+            );
+          } else {
+            excludedAccts.add(acct);
+          }
         }
         result.add(
-          BankWithAccounts(bank: bank, accounts: bankAccts, totals: totals),
+          BankWithAccounts(
+            bank: bank,
+            accounts: bankAccts,
+            totals: activeTotals,
+            activeAccounts: activeAccts,
+            inactiveOrArchivedAccounts: excludedAccts,
+            allAccountsTotals: allTotals,
+          ),
         );
       }
 
@@ -812,6 +888,24 @@ class BankAccountRepository {
               ..limit(1))
             .getSingleOrNull();
     return linkedStatementFile != null;
+  }
+
+  void _validateOpeningBalanceDate(DateTime? date) {
+    if (date == null) return;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final localDate = date.isUtc ? date.toLocal() : date;
+    final effectiveDay = DateTime(
+      localDate.year,
+      localDate.month,
+      localDate.day,
+    );
+    if (effectiveDay.isAfter(today)) {
+      throw const ValidationException(
+        'Opening balance effective date cannot be in the future.',
+        code: 'future_opening_balance_date',
+      );
+    }
   }
 
   String? _normalizeNullable(String? value) {

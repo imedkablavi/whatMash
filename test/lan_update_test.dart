@@ -202,6 +202,24 @@ class _FakeNativeBridge extends NativeBridgeService {
   }
 
   @override
+  Future<ApkInstallLaunchResult> installApkWithResult({
+    required String apkPath,
+    required String versionName,
+    String? attemptId,
+  }) async {
+    final launched = await installApk(
+      apkPath: apkPath,
+      versionName: versionName,
+    );
+    return ApkInstallLaunchResult(
+      launched: launched,
+      attemptId: attemptId,
+      sessionId: launched ? 100 + installApkCalls : null,
+      phase: launched ? 'commit_session' : 'verify_archive',
+    );
+  }
+
+  @override
   Stream<Map<dynamic, dynamic>> get updateEventsStream =>
       eventsController.stream;
 
@@ -1392,6 +1410,8 @@ void main() {
 
         await h.service.handleUpdateEvent({
           'type': 'install_cancelled',
+          'sessionId': h.service.state.activeInstallSessionId,
+          'attemptId': h.service.state.activeInstallAttemptId,
           'message': 'User dismissed installer',
         });
         expect(h.service.state.stage, UpdateStage.cancelled);
@@ -1431,11 +1451,18 @@ void main() {
 
         await h.service.handleUpdateEvent({
           'type': 'install_failed',
+          'sessionId': h.service.state.activeInstallSessionId,
+          'attemptId': h.service.state.activeInstallAttemptId,
           'status': 'STATUS_FAILURE_STORAGE',
           'message': 'Installer ran out of space',
         });
         expect(h.service.state.stage, UpdateStage.error);
-        expect(h.service.state.errorCode, 'STATUS_FAILURE_STORAGE');
+        expect(h.service.state.errorCode, 'update_install_storage_failure');
+        expect(
+          h.service.state.diagnosticError?.nativeStatusName,
+          'STATUS_FAILURE_STORAGE',
+        );
+        expect(h.service.state.diagnosticError?.nativeStatusCode, 6);
         expect(h.notifications.immediate, hasLength(1));
         expect(
           h.notifications.immediate.single.body,
@@ -1809,7 +1836,9 @@ void main() {
         );
         final bridge = _FakeNativeBridge();
         final notifAdapter = _FakeNotificationAdapter();
-        SharedPreferences.setMockInitialValues(<String, Object>{});
+        SharedPreferences.setMockInitialValues(<String, Object>{
+          'lan_update_trusted_signing_cert_sha256': 'a' * 64,
+        });
         final prefs = await SharedPreferences.getInstance();
         final service = LanUpdateService(
           db: migratedDb,
@@ -2003,7 +2032,9 @@ void main() {
             ),
           );
 
-          SharedPreferences.setMockInitialValues(<String, Object>{});
+          SharedPreferences.setMockInitialValues(<String, Object>{
+            'lan_update_trusted_signing_cert_sha256': 'a' * 64,
+          });
           final prefs = await SharedPreferences.getInstance();
           db = AppDatabase.forTesting(
             DatabaseConnection(

@@ -43,6 +43,9 @@ class GenericCsvStatementParser extends AbstractStatementParser {
   }
 
   static const int maxFileBytes = 20 * 1024 * 1024;
+  static const int maxRows = maxCsvRows;
+  static const int maxColumns = maxCsvColumns;
+  static const int maxFieldLength = maxCsvFieldLength;
 
   @override
   ParsedStatementResult parse({
@@ -63,9 +66,25 @@ class GenericCsvStatementParser extends AbstractStatementParser {
       );
     }
     final text = decodeStatementBytes(bytes);
-    final rows = parseCsvRows(text);
+    final csvResult = parseCsvRowsBounded(
+      text,
+      maxRows: maxRows,
+      maxColumns: maxColumns,
+      maxFieldLength: maxFieldLength,
+    );
+    if (csvResult.warnings.isNotEmpty) {
+      return ParsedStatementResult(
+        parserName: parserName,
+        fileFormat: 'csv',
+        confidence: 0.0,
+        detectedBankName: bankNameHint,
+        sections: const [],
+        warnings: csvResult.warnings,
+        requiresManualMapping: false,
+      );
+    }
     return parseTableRows(
-      rows,
+      csvResult.rows,
       fileFormat: 'csv',
       detectedBankName: bankNameHint,
       columnMapping: columnMapping,

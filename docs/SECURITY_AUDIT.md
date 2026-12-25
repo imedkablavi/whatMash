@@ -2,7 +2,8 @@
 
 - **Audit Date:** 2026-12-25
 - **Scope:** repository root (Dart `lib/`, Kotlin `android/app/src/main/kotlin/`, `AndroidManifest.xml`, Android XML configs, `android/app/build.gradle.kts`, `pubspec.yaml`, `.gitignore`, and Node LAN update server scripts in `scripts/`)
-- **App Version:** `2.0.0+6` (`com.whatmash.app`, `minSdk = 24`, `targetSdk = 35`, `compileSdk = 36`)
+- **App Version:** `2.1.2+9` (`com.whatmash.app`, `minSdk = 24`, `targetSdk = 35`, `compileSdk = 36`, Drift schema `v6` / 36 tables)
+- **Phase 1 Remediation Update (`2026-12-25`):** Findings **H-1** (bounded XLSX/PDF/CSV extraction + sequential picker), **M-2 (safety snapshot)** (AES-256-GCM atomic `whatmash_pre_restore_safety.whatmash.enc`), and **I-1** (retryable `highestInstalledVersionCode` update state) were remediated and verified in `v2.1.1+8`. Remaining open items: Hardware Keystore wrapping for `SharedPreferences` local recovery keys (`M-2` key storage), removal of optional `--http` mode (`M-4`), receipt magic-byte inspection (`M-5`), and App Lock PIN backoff (`M-6`).
 - **Mode:** Read-only, evidence-based static code audit. **No Dart, Kotlin, XML, or JS production files were modified.** No secret/keystore/private-key file contents were read or printed.
 
 ---

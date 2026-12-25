@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
@@ -67,7 +68,28 @@ class GenericExcelStatementParser extends AbstractStatementParser {
 
   static const int maxFileBytes = 20 * 1024 * 1024;
   static const int maxArchiveEntries = 256;
+  static const int maxEntryUncompressedBytes = 15 * 1024 * 1024;
   static const int maxUncompressedBytes = 50 * 1024 * 1024;
+  static const int maxXmlPartBytes = 15 * 1024 * 1024;
+  static const double maxCompressionRatio = 100.0;
+  static const int maxSharedStrings = 200000;
+  static const int maxWorksheetRows = 50000;
+  static const int maxWorksheetCells = 500000;
+  static const int _maxExcelColumnIndex = 16383; // Column XFD
+  static const int _ratioCheckThresholdBytes = 64 * 1024;
+  static const int _streamChunkBytes = 4096;
+
+  ParsedStatementResult _limitFailure(String? bankNameHint, String warning) {
+    return ParsedStatementResult(
+      parserName: parserName,
+      fileFormat: 'xlsx',
+      confidence: 0.0,
+      detectedBankName: bankNameHint,
+      sections: const [],
+      warnings: [warning],
+      requiresManualMapping: false,
+    );
+  }
 
   @override
   ParsedStatementResult parse({
@@ -77,15 +99,7 @@ class GenericExcelStatementParser extends AbstractStatementParser {
     ColumnMappingConfig? columnMapping,
   }) {
     if (bytes.length > maxFileBytes) {
-      return ParsedStatementResult(
-        parserName: parserName,
-        fileFormat: 'xlsx',
-        confidence: 0.0,
-        detectedBankName: bankNameHint,
-        sections: const [],
-        warnings: const ['statement_file_too_large'],
-        requiresManualMapping: false,
-      );
+      return _limitFailure(bankNameHint, 'statement_file_too_large');
     }
     final lower = fileName.toLowerCase();
     if (isLegacyXlsBytes(bytes) ||
@@ -102,35 +116,54 @@ class GenericExcelStatementParser extends AbstractStatementParser {
       );
     }
 
-    Archive archive;
+    final fileIndex = <String, ZipFileHeader>{};
     try {
-      archive = ZipDecoder().decodeBytes(bytes, verify: false);
-      if (archive.length > maxArchiveEntries) {
+      final zipDirectory = ZipDirectory();
+      zipDirectory.read(InputMemoryStream(bytes));
+      if (zipDirectory.filePosition < 0) {
         return ParsedStatementResult(
           parserName: parserName,
           fileFormat: 'xlsx',
           confidence: 0.0,
           detectedBankName: bankNameHint,
           sections: const [],
-          warnings: const ['xlsx_too_many_entries'],
-          requiresManualMapping: false,
+          warnings: const ['corrupt_or_invalid_xlsx_archive'],
+          requiresManualMapping: true,
         );
       }
-      var totalUncompressed = 0;
-      for (final file in archive) {
-        if (!file.isFile) continue;
-        totalUncompressed += file.size;
-        if (totalUncompressed > maxUncompressedBytes) {
-          return ParsedStatementResult(
-            parserName: parserName,
-            fileFormat: 'xlsx',
-            confidence: 0.0,
-            detectedBankName: bankNameHint,
-            sections: const [],
-            warnings: const ['xlsx_uncompressed_size_exceeded'],
-            requiresManualMapping: false,
-          );
+
+      if (zipDirectory.fileHeaders.length > maxArchiveEntries) {
+        return _limitFailure(bankNameHint, 'xlsx_too_many_entries');
+      }
+
+      var totalHeaderUncompressed = 0;
+      for (final header in zipDirectory.fileHeaders) {
+        final norm = header.filename
+            .replaceAll('\\', '/')
+            .replaceFirst(RegExp(r'^/+'), '');
+        if (norm.isEmpty || norm.endsWith('/')) continue;
+
+        if (header.uncompressedSize < 0 || header.compressedSize < 0) {
+          return _limitFailure(bankNameHint, 'xlsx_uncompressed_size_exceeded');
         }
+        if (header.uncompressedSize > maxEntryUncompressedBytes) {
+          return _limitFailure(bankNameHint, 'xlsx_uncompressed_size_exceeded');
+        }
+        totalHeaderUncompressed += header.uncompressedSize;
+        if (totalHeaderUncompressed > maxUncompressedBytes) {
+          return _limitFailure(bankNameHint, 'xlsx_uncompressed_size_exceeded');
+        }
+        if (header.compressedSize > 0 &&
+            header.uncompressedSize > _ratioCheckThresholdBytes &&
+            (header.uncompressedSize / header.compressedSize) >
+                maxCompressionRatio) {
+          return _limitFailure(bankNameHint, 'xlsx_compression_ratio_exceeded');
+        }
+        if (header.compressedSize == 0 && header.uncompressedSize > 0) {
+          return _limitFailure(bankNameHint, 'xlsx_compression_ratio_exceeded');
+        }
+
+        fileIndex[norm.toLowerCase()] = header;
       }
     } catch (_) {
       return ParsedStatementResult(
@@ -144,21 +177,23 @@ class GenericExcelStatementParser extends AbstractStatementParser {
       );
     }
 
-    final fileIndex = <String, ArchiveFile>{};
-    for (final file in archive) {
-      if (!file.isFile) continue;
-      final norm = file.name
-          .replaceAll('\\', '/')
-          .replaceFirst(RegExp(r'^/+'), '');
-      fileIndex[norm.toLowerCase()] = file;
-    }
+    var remainingBudget = maxUncompressedBytes;
 
     String? readXmlEntry(String path) {
       final norm = path.replaceAll('\\', '/').replaceFirst(RegExp(r'^/+'), '');
-      final entry = fileIndex[norm.toLowerCase()];
-      if (entry == null) return null;
-      final raw = entry.readBytes();
-      if (raw == null || raw.isEmpty) return null;
+      final header = fileIndex[norm.toLowerCase()];
+      if (header == null) return null;
+
+      final entryBudget = remainingBudget < maxXmlPartBytes
+          ? remainingBudget
+          : maxXmlPartBytes;
+      if (entryBudget <= 0) {
+        throw const _XlsxLimitException('xlsx_uncompressed_size_exceeded');
+      }
+
+      final raw = _extractZipEntryBounded(bytes, header, entryBudget);
+      remainingBudget -= raw.length;
+      if (raw.isEmpty) return null;
       String decoded;
       try {
         decoded = decodeStatementBytes(raw);
@@ -171,156 +206,258 @@ class GenericExcelStatementParser extends AbstractStatementParser {
       return decoded;
     }
 
-    // 1. Parse shared strings table (optional).
-    final sharedStrings = _parseSharedStrings(
-      readXmlEntry('xl/sharedStrings.xml'),
-    );
+    try {
+      // 1. Parse shared strings table (optional).
+      final sharedStrings = _parseSharedStrings(
+        readXmlEntry('xl/sharedStrings.xml'),
+      );
 
-    // 2. Enumerate worksheets from workbook.xml + workbook.xml.rels.
-    final sheetEntries = _resolveWorksheetEntries(
-      workbookXml: readXmlEntry('xl/workbook.xml'),
-      relsXml: readXmlEntry('xl/_rels/workbook.xml.rels'),
-      fileIndex: fileIndex,
-    );
+      // 2. Enumerate worksheets from workbook.xml + workbook.xml.rels.
+      final sheetEntries = _resolveWorksheetEntries(
+        workbookXml: readXmlEntry('xl/workbook.xml'),
+        relsXml: readXmlEntry('xl/_rels/workbook.xml.rels'),
+        fileIndex: fileIndex,
+      );
 
-    if (sheetEntries.isEmpty) {
+      if (sheetEntries.isEmpty) {
+        return ParsedStatementResult(
+          parserName: parserName,
+          fileFormat: 'xlsx',
+          confidence: 0.0,
+          detectedBankName: bankNameHint,
+          sections: const [],
+          warnings: const ['no_worksheets_found_in_xlsx'],
+          requiresManualMapping: true,
+        );
+      }
+
+      final sections = <ParsedStatementSection>[];
+      final warnings = <String>{};
+      String? detectedBank = bankNameHint;
+      var anyManualMapping = false;
+      var highestBankConfidence = 0.0;
+
+      final ziraat = ZiraatStatementParser();
+      final ykb = YapiKrediStatementParser();
+      final vakif = VakifBankStatementParser();
+      final generic = GenericCsvStatementParser();
+
+      for (final entry in sheetEntries) {
+        final xmlText = readXmlEntry(entry.path);
+        if (xmlText == null) {
+          warnings.add('unreadable_worksheet:${entry.name}');
+          continue;
+        }
+
+        List<List<String>> rows;
+        try {
+          rows = _parseWorksheetRows(xmlText, sharedStrings);
+        } on _XlsxLimitException {
+          rethrow;
+        } catch (_) {
+          warnings.add('malformed_worksheet_xml:${entry.name}');
+          continue;
+        }
+
+        if (rows.isEmpty) continue;
+
+        final sampleText = rows.take(25).map((r) => r.join(' ')).join('\n');
+        final zScore = ZiraatStatementParser.scoreTextSignature(
+          sampleText,
+          bankNameHint: bankNameHint,
+        );
+        final yScore = YapiKrediStatementParser.scoreTextSignature(
+          sampleText,
+          bankNameHint: bankNameHint,
+        );
+        final vScore = VakifBankStatementParser.scoreTextSignature(
+          sampleText,
+          bankNameHint: bankNameHint,
+        );
+
+        ParsedStatementResult sheetResult;
+        if (zScore >= 0.45 && zScore >= yScore && zScore >= vScore) {
+          sheetResult = ziraat.parseTableRows(
+            rows,
+            fileFormat: 'xlsx',
+            columnMapping: sections.isEmpty ? columnMapping : null,
+            sectionLabel: entry.name,
+          );
+        } else if (yScore >= 0.45 && yScore >= zScore && yScore >= vScore) {
+          sheetResult = ykb.parseTableRows(
+            rows,
+            fileFormat: 'xlsx',
+            columnMapping: sections.isEmpty ? columnMapping : null,
+            sectionLabel: entry.name,
+          );
+        } else if (vScore >= 0.45 && vScore >= zScore && vScore >= yScore) {
+          sheetResult = vakif.parseTableRows(
+            rows,
+            fileFormat: 'xlsx',
+            columnMapping: sections.isEmpty ? columnMapping : null,
+            sectionLabel: entry.name,
+          );
+        } else {
+          sheetResult = generic.parseTableRows(
+            rows,
+            fileFormat: 'xlsx',
+            detectedBankName: bankNameHint,
+            columnMapping: sections.isEmpty ? columnMapping : null,
+            sectionLabel: entry.name,
+          );
+        }
+
+        if (sheetResult.detectedBankName != null &&
+            sheetResult.confidence > highestBankConfidence) {
+          detectedBank = sheetResult.detectedBankName;
+          highestBankConfidence = sheetResult.confidence;
+        } else if (sheetResult.confidence > highestBankConfidence) {
+          highestBankConfidence = sheetResult.confidence;
+        }
+
+        if (sheetResult.requiresManualMapping) {
+          anyManualMapping = true;
+        }
+        warnings.addAll(sheetResult.warnings);
+        sections.addAll(sheetResult.sections);
+      }
+
+      if (sections.isEmpty) {
+        return ParsedStatementResult(
+          parserName: parserName,
+          fileFormat: 'xlsx',
+          confidence: 0.0,
+          detectedBankName: detectedBank,
+          sections: const [],
+          warnings: warnings.isEmpty
+              ? const ['empty_xlsx_workbook']
+              : warnings.toList(),
+          requiresManualMapping: true,
+        );
+      }
+
+      final accountIds = sections
+          .map((s) => s.detectedAccountIdentifier)
+          .whereType<String>()
+          .toSet();
+      final isAmbiguousMultiAccount =
+          sections.length > 1 && accountIds.length < sections.length;
+
+      final confidence = anyManualMapping
+          ? (highestBankConfidence > 0.35 ? 0.35 : highestBankConfidence)
+          : (isAmbiguousMultiAccount
+                ? (highestBankConfidence > 0.78 ? 0.78 : highestBankConfidence)
+                : highestBankConfidence);
+
+      return ParsedStatementResult(
+        parserName: parserName,
+        fileFormat: 'xlsx',
+        confidence: confidence,
+        detectedBankName: detectedBank,
+        sections: sections,
+        warnings: warnings.toList(),
+        requiresManualMapping: anyManualMapping,
+        isAmbiguousMultiAccount: isAmbiguousMultiAccount,
+      );
+    } on _XlsxLimitException catch (e) {
+      return _limitFailure(bankNameHint, e.warning);
+    } catch (_) {
       return ParsedStatementResult(
         parserName: parserName,
         fileFormat: 'xlsx',
         confidence: 0.0,
         detectedBankName: bankNameHint,
         sections: const [],
-        warnings: const ['no_worksheets_found_in_xlsx'],
+        warnings: const ['corrupt_or_invalid_xlsx_archive'],
         requiresManualMapping: true,
       );
     }
+  }
 
-    final sections = <ParsedStatementSection>[];
-    final warnings = <String>{};
-    String? detectedBank = bankNameHint;
-    var anyManualMapping = false;
-    var highestBankConfidence = 0.0;
-
-    final ziraat = ZiraatStatementParser();
-    final ykb = YapiKrediStatementParser();
-    final vakif = VakifBankStatementParser();
-    final generic = GenericCsvStatementParser();
-
-    for (final entry in sheetEntries) {
-      final xmlText = readXmlEntry(entry.path);
-      if (xmlText == null) {
-        warnings.add('unreadable_worksheet:${entry.name}');
-        continue;
-      }
-
-      List<List<String>> rows;
-      try {
-        rows = _parseWorksheetRows(xmlText, sharedStrings);
-      } catch (_) {
-        warnings.add('malformed_worksheet_xml:${entry.name}');
-        continue;
-      }
-
-      if (rows.isEmpty) continue;
-
-      final sampleText = rows.take(25).map((r) => r.join(' ')).join('\n');
-      final zScore = ZiraatStatementParser.scoreTextSignature(
-        sampleText,
-        bankNameHint: bankNameHint,
-      );
-      final yScore = YapiKrediStatementParser.scoreTextSignature(
-        sampleText,
-        bankNameHint: bankNameHint,
-      );
-      final vScore = VakifBankStatementParser.scoreTextSignature(
-        sampleText,
-        bankNameHint: bankNameHint,
-      );
-
-      ParsedStatementResult sheetResult;
-      if (zScore >= 0.45 && zScore >= yScore && zScore >= vScore) {
-        sheetResult = ziraat.parseTableRows(
-          rows,
-          fileFormat: 'xlsx',
-          columnMapping: sections.isEmpty ? columnMapping : null,
-          sectionLabel: entry.name,
-        );
-      } else if (yScore >= 0.45 && yScore >= zScore && yScore >= vScore) {
-        sheetResult = ykb.parseTableRows(
-          rows,
-          fileFormat: 'xlsx',
-          columnMapping: sections.isEmpty ? columnMapping : null,
-          sectionLabel: entry.name,
-        );
-      } else if (vScore >= 0.45 && vScore >= zScore && vScore >= yScore) {
-        sheetResult = vakif.parseTableRows(
-          rows,
-          fileFormat: 'xlsx',
-          columnMapping: sections.isEmpty ? columnMapping : null,
-          sectionLabel: entry.name,
-        );
-      } else {
-        sheetResult = generic.parseTableRows(
-          rows,
-          fileFormat: 'xlsx',
-          detectedBankName: bankNameHint,
-          columnMapping: sections.isEmpty ? columnMapping : null,
-          sectionLabel: entry.name,
-        );
-      }
-
-      if (sheetResult.detectedBankName != null &&
-          sheetResult.confidence > highestBankConfidence) {
-        detectedBank = sheetResult.detectedBankName;
-        highestBankConfidence = sheetResult.confidence;
-      } else if (sheetResult.confidence > highestBankConfidence) {
-        highestBankConfidence = sheetResult.confidence;
-      }
-
-      if (sheetResult.requiresManualMapping) {
-        anyManualMapping = true;
-      }
-      warnings.addAll(sheetResult.warnings);
-      sections.addAll(sheetResult.sections);
+  /// Extracts a single ZIP entry using bounded streaming decompression.
+  ///
+  /// Never calls `ArchiveFile.readBytes()`, ensuring hostile archives with
+  /// forged central directory sizes are aborted immediately once output
+  /// exceeds [maxOutputBytes] or [maxCompressionRatio].
+  Uint8List _extractZipEntryBounded(
+    Uint8List archiveBytes,
+    ZipFileHeader header,
+    int maxOutputBytes,
+  ) {
+    final localOffset = header.localHeaderOffset;
+    if (localOffset < 0 ||
+        archiveBytes.length < 30 ||
+        localOffset > archiveBytes.length - 30) {
+      throw const FormatException('Invalid ZIP local file header offset');
     }
 
-    if (sections.isEmpty) {
-      return ParsedStatementResult(
-        parserName: parserName,
-        fileFormat: 'xlsx',
-        confidence: 0.0,
-        detectedBankName: detectedBank,
-        sections: const [],
-        warnings: warnings.isEmpty
-            ? const ['empty_xlsx_workbook']
-            : warnings.toList(),
-        requiresManualMapping: true,
+    final bd = ByteData.sublistView(archiveBytes);
+    final sig = bd.getUint32(localOffset, Endian.little);
+    if (sig != ZipFile.zipSignature) {
+      throw const FormatException('Invalid ZIP local file header signature');
+    }
+
+    final flags = bd.getUint16(localOffset + 6, Endian.little);
+    if ((flags & 0x1) != 0) {
+      throw const FormatException('Encrypted ZIP entries are not supported');
+    }
+
+    final fnLen = bd.getUint16(localOffset + 26, Endian.little);
+    final exLen = bd.getUint16(localOffset + 28, Endian.little);
+    final headerEnd = localOffset + 30;
+    final nameAndExtra = fnLen + exLen;
+    if (nameAndExtra > archiveBytes.length - headerEnd) {
+      throw const FormatException('Truncated ZIP local file header');
+    }
+
+    final dataStart = headerEnd + nameAndExtra;
+    final compressedSize = header.compressedSize;
+    if (compressedSize < 0 ||
+        compressedSize > archiveBytes.length - dataStart) {
+      throw const FormatException('Truncated ZIP entry payload');
+    }
+
+    final method = header.compressionMethod;
+    if (method == ZipFile.zipCompressionStore) {
+      if (compressedSize > maxOutputBytes) {
+        throw const _XlsxLimitException('xlsx_uncompressed_size_exceeded');
+      }
+      return Uint8List.sublistView(
+        archiveBytes,
+        dataStart,
+        dataStart + compressedSize,
       );
     }
 
-    final accountIds = sections
-        .map((s) => s.detectedAccountIdentifier)
-        .whereType<String>()
-        .toSet();
-    final isAmbiguousMultiAccount =
-        sections.length > 1 && accountIds.length < sections.length;
+    if (method == ZipFile.zipCompressionDeflate) {
+      final compressed = Uint8List.sublistView(
+        archiveBytes,
+        dataStart,
+        dataStart + compressedSize,
+      );
+      final sink = _XlsxBoundedBytesSink(
+        maxBytes: maxOutputBytes,
+        compressedSize: compressedSize,
+        maxCompressionRatio: maxCompressionRatio,
+      );
+      final converter = ZLibCodec(
+        raw: true,
+      ).decoder.startChunkedConversion(sink);
+      for (
+        var offset = 0;
+        offset < compressed.length;
+        offset += _streamChunkBytes
+      ) {
+        final end = offset + _streamChunkBytes < compressed.length
+            ? offset + _streamChunkBytes
+            : compressed.length;
+        converter.add(Uint8List.sublistView(compressed, offset, end));
+      }
+      converter.close();
+      return sink.toBytes();
+    }
 
-    final confidence = anyManualMapping
-        ? (highestBankConfidence > 0.35 ? 0.35 : highestBankConfidence)
-        : (isAmbiguousMultiAccount
-              ? (highestBankConfidence > 0.78 ? 0.78 : highestBankConfidence)
-              : highestBankConfidence);
-
-    return ParsedStatementResult(
-      parserName: parserName,
-      fileFormat: 'xlsx',
-      confidence: confidence,
-      detectedBankName: detectedBank,
-      sections: sections,
-      warnings: warnings.toList(),
-      requiresManualMapping: anyManualMapping,
-      isAmbiguousMultiAccount: isAmbiguousMultiAccount,
-    );
+    throw FormatException('Unsupported ZIP compression method: $method');
   }
 
   List<String> _parseSharedStrings(String? xmlText) {
@@ -330,6 +467,9 @@ class GenericExcelStatementParser extends AbstractStatementParser {
       final out = <String>[];
       for (final si in doc.descendants.whereType<XmlElement>()) {
         if (si.name.local != 'si') continue;
+        if (out.length >= maxSharedStrings) {
+          throw const _XlsxLimitException('xlsx_shared_strings_limit_exceeded');
+        }
         final buf = StringBuffer();
         // Collect <t> directly inside <si> or inside rich run <r><t>.
         for (final child in si.childElements) {
@@ -346,6 +486,8 @@ class GenericExcelStatementParser extends AbstractStatementParser {
         out.add(buf.toString());
       }
       return out;
+    } on _XlsxLimitException {
+      rethrow;
     } catch (_) {
       return const [];
     }
@@ -354,7 +496,7 @@ class GenericExcelStatementParser extends AbstractStatementParser {
   List<_SheetRef> _resolveWorksheetEntries({
     required String? workbookXml,
     required String? relsXml,
-    required Map<String, ArchiveFile> fileIndex,
+    required Map<String, ZipFileHeader> fileIndex,
   }) {
     final relTargets = <String, String>{};
     if (relsXml != null && relsXml.trim().isNotEmpty) {
@@ -426,19 +568,30 @@ class GenericExcelStatementParser extends AbstractStatementParser {
   ) {
     final doc = XmlDocument.parse(xmlText);
     final rows = <List<String>>[];
+    var totalCells = 0;
 
     for (final rowEl in doc.descendants.whereType<XmlElement>()) {
       if (rowEl.name.local != 'row') continue;
+      if (rows.length >= maxWorksheetRows) {
+        throw const _XlsxLimitException('xlsx_row_limit_exceeded');
+      }
       final cellMap = <int, String>{};
       var maxCol = -1;
       var nextSequentialCol = 0;
 
       for (final cellEl in rowEl.childElements) {
         if (cellEl.name.local != 'c') continue;
+        totalCells++;
+        if (totalCells > maxWorksheetCells) {
+          throw const _XlsxLimitException('xlsx_cell_limit_exceeded');
+        }
         final refAttr = cellEl.getAttribute('r');
         final colIndex = refAttr != null
             ? (_cellRefToColIndex(refAttr) ?? nextSequentialCol)
             : nextSequentialCol;
+        if (colIndex < 0 || colIndex > _maxExcelColumnIndex) {
+          throw const _XlsxLimitException('xlsx_cell_limit_exceeded');
+        }
         nextSequentialCol = colIndex + 1;
         if (colIndex > maxCol) maxCol = colIndex;
 
@@ -671,4 +824,45 @@ class _SheetRef {
 
   final String name;
   final String path;
+}
+
+class _XlsxLimitException implements Exception {
+  const _XlsxLimitException(this.warning);
+  final String warning;
+}
+
+/// Chunked output sink that aborts decompression immediately if output exceeds
+/// [maxBytes] or [maxCompressionRatio] (after the threshold).
+class _XlsxBoundedBytesSink implements Sink<List<int>> {
+  _XlsxBoundedBytesSink({
+    required this.maxBytes,
+    required this.compressedSize,
+    required this.maxCompressionRatio,
+  });
+
+  final int maxBytes;
+  final int compressedSize;
+  final double maxCompressionRatio;
+  final BytesBuilder _builder = BytesBuilder(copy: false);
+  int _totalBytes = 0;
+
+  @override
+  void add(List<int> data) {
+    if (data.isEmpty) return;
+    if (data.length > maxBytes - _totalBytes) {
+      throw const _XlsxLimitException('xlsx_uncompressed_size_exceeded');
+    }
+    _totalBytes += data.length;
+    if (_totalBytes > GenericExcelStatementParser._ratioCheckThresholdBytes &&
+        (compressedSize == 0 ||
+            (_totalBytes / compressedSize) > maxCompressionRatio)) {
+      throw const _XlsxLimitException('xlsx_compression_ratio_exceeded');
+    }
+    _builder.add(data);
+  }
+
+  @override
+  void close() {}
+
+  Uint8List toBytes() => _builder.takeBytes();
 }

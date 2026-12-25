@@ -7,6 +7,7 @@ import '../../../core/l10n/app_localizations.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../data/repositories/bank_account_repository.dart';
 import '../../../providers/app_providers.dart';
+import '../../../services/balance_service.dart';
 import '../../widgets/common_widgets.dart';
 
 class AccountsScreen extends ConsumerWidget {
@@ -55,9 +56,13 @@ class AccountsScreen extends ConsumerWidget {
 
           var overall = const CurrencyTotals();
           for (final b in banks) {
-            if (!b.bank.isActive) continue;
             for (final a in b.accounts) {
-              if (!a.account.isActive) continue;
+              if (!BalanceService.isEligibleForAvailableBalance(
+                a.account,
+                b.bank,
+              )) {
+                continue;
+              }
               overall = overall.add(a.currency, a.currentBalanceMinor);
             }
           }
@@ -265,11 +270,26 @@ class _BankGroupCard extends StatelessWidget {
             ),
           ),
           if (item.accounts.isNotEmpty) ...[
-            Padding(
-              padding: const EdgeInsetsDirectional.fromSTEB(14, 10, 14, 4),
-              child: CurrencyTotalsPair(totals: item.totals, compact: true),
-            ),
-            for (var i = 0; i < item.accounts.length; i++) ...[
+            if (item.activeAccounts.isNotEmpty || !bank.isActive)
+              Padding(
+                padding: const EdgeInsetsDirectional.fromSTEB(14, 10, 14, 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    CurrencyTotalsPair(totals: item.totals, compact: true),
+                    if (!bank.isActive) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        l10n.tr('excludedFromTotals'),
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            for (var i = 0; i < item.activeAccounts.length; i++) ...[
               if (i > 0)
                 Divider(
                   height: 1,
@@ -278,7 +298,41 @@ class _BankGroupCard extends StatelessWidget {
                     alpha: 0.4,
                   ),
                 ),
-              _AccountRow(accountItem: item.accounts[i], accent: accent),
+              _AccountRow(accountItem: item.activeAccounts[i], accent: accent),
+            ],
+            if (item.inactiveOrArchivedAccounts.isNotEmpty) ...[
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsetsDirectional.fromSTEB(14, 8, 14, 6),
+                color: theme.colorScheme.surfaceContainerHighest.withValues(
+                  alpha: 0.4,
+                ),
+                child: Text(
+                  '${l10n.tr('inactiveAndArchivedSection')} (${item.inactiveOrArchivedAccounts.length})',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              for (
+                var i = 0;
+                i < item.inactiveOrArchivedAccounts.length;
+                i++
+              ) ...[
+                if (i > 0)
+                  Divider(
+                    height: 1,
+                    indent: 58,
+                    color: theme.colorScheme.outlineVariant.withValues(
+                      alpha: 0.4,
+                    ),
+                  ),
+                _AccountRow(
+                  accountItem: item.inactiveOrArchivedAccounts[i],
+                  accent: accent,
+                ),
+              ],
             ],
           ] else
             Padding(
@@ -376,7 +430,10 @@ class _AccountRow extends StatelessWidget {
               ),
             ),
           ),
-          if (!acc.isActive) ...[
+          if (acc.isArchived) ...[
+            const SizedBox(width: 6),
+            _StatusPill(active: false, label: l10n.tr('archived')),
+          ] else if (!acc.isActive) ...[
             const SizedBox(width: 6),
             _StatusPill(active: false, label: l10n.tr('inactive')),
           ],

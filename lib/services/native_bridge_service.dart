@@ -49,6 +49,64 @@ class RawBankEvent {
   final DateTime receivedAt;
 }
 
+class ApkInstallLaunchResult {
+  const ApkInstallLaunchResult({
+    required this.launched,
+    this.sessionId,
+    this.attemptId,
+    this.errorCode,
+    this.nativeStatusCode,
+    this.nativeStatusName,
+    this.nativeStatusMessage,
+    this.phase,
+  });
+
+  factory ApkInstallLaunchResult.fromRaw(dynamic raw) {
+    if (raw is bool) {
+      return ApkInstallLaunchResult(launched: raw);
+    }
+    if (raw is Map) {
+      int? parseInt(dynamic value) {
+        if (value is int) return value;
+        if (value is num) return value.toInt();
+        if (value is String) return int.tryParse(value.trim());
+        return null;
+      }
+
+      String? parseNullableString(dynamic value) {
+        if (value == null) return null;
+        final text = value.toString();
+        return text.isEmpty ? null : text;
+      }
+
+      return ApkInstallLaunchResult(
+        launched: raw['launched'] == true,
+        sessionId: parseInt(raw['sessionId']),
+        attemptId: parseNullableString(raw['attemptId']),
+        errorCode: parseNullableString(raw['errorCode']),
+        nativeStatusCode: parseInt(raw['nativeStatusCode']),
+        nativeStatusName: parseNullableString(raw['nativeStatusName']),
+        nativeStatusMessage: parseNullableString(raw['nativeStatusMessage']),
+        phase: parseNullableString(raw['phase']),
+      );
+    }
+    return const ApkInstallLaunchResult(
+      launched: false,
+      errorCode: 'install_launch_failed',
+      nativeStatusMessage: 'Native package installer returned no result.',
+    );
+  }
+
+  final bool launched;
+  final int? sessionId;
+  final String? attemptId;
+  final String? errorCode;
+  final int? nativeStatusCode;
+  final String? nativeStatusName;
+  final String? nativeStatusMessage;
+  final String? phase;
+}
+
 class NativeBridgeService {
   NativeBridgeService({
     MethodChannel? methodChannel,
@@ -458,21 +516,48 @@ class NativeBridgeService {
     }
   }
 
+  Future<ApkInstallLaunchResult> installApkWithResult({
+    required String apkPath,
+    required String versionName,
+    String? attemptId,
+  }) async {
+    try {
+      final args = <String, dynamic>{
+        'apkPath': apkPath,
+        'versionName': versionName,
+        if (attemptId != null && attemptId.trim().isNotEmpty)
+          'attemptId': attemptId.trim(),
+      };
+      final raw = await _methodChannel.invokeMethod<dynamic>(
+        'installApk',
+        args,
+      );
+      return ApkInstallLaunchResult.fromRaw(raw);
+    } on MissingPluginException {
+      return const ApkInstallLaunchResult(
+        launched: false,
+        errorCode: 'missing_plugin',
+        nativeStatusMessage: 'Native package installer plugin unavailable.',
+      );
+    } on PlatformException catch (e) {
+      return ApkInstallLaunchResult(
+        launched: false,
+        errorCode: e.code,
+        nativeStatusMessage:
+            e.message ?? 'Could not launch Android package installer.',
+      );
+    }
+  }
+
   Future<bool> installApk({
     required String apkPath,
     required String versionName,
   }) async {
-    try {
-      return await _methodChannel.invokeMethod<bool>('installApk', {
-            'apkPath': apkPath,
-            'versionName': versionName,
-          }) ??
-          false;
-    } on MissingPluginException {
-      return false;
-    } on PlatformException {
-      return false;
-    }
+    final result = await installApkWithResult(
+      apkPath: apkPath,
+      versionName: versionName,
+    );
+    return result.launched;
   }
 
   Stream<Map<dynamic, dynamic>> get updateEventsStream {

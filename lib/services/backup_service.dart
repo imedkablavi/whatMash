@@ -9,6 +9,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/currency.dart';
 import '../core/errors/app_exception.dart';
@@ -35,16 +36,21 @@ class DecodedBackup {
 }
 
 class BackupService {
-  BackupService(this._db);
+  BackupService(this._db, {this._prefs});
 
   final AppDatabase _db;
+  final SharedPreferences? _prefs;
 
   static const String plainFormat = 'whatmash_backup_v1';
   static const String encryptedFormat = 'whatmash_backup_encrypted_v1';
   static const int currentSchemaVersion = 6;
   static const int maxTotalAttachmentsBytes = 50 * 1024 * 1024;
   static const int _pbkdf2Iterations = 100000;
-  static const String _safetyFileName = 'whatmash_pre_restore_safety.json';
+  static const String safetyBackupFileName =
+      'whatmash_pre_restore_safety.whatmash.enc';
+  static const String legacySafetyBackupFileName =
+      'whatmash_pre_restore_safety.json';
+  static const String _safetyBackupKeyPref = 'whatmash_pre_restore_safety_key';
 
   static const List<String> _requiredTables = [
     'banks',
@@ -555,6 +561,7 @@ class BackupService {
     String? password,
     File? safetyBackupFile,
     Directory? attachmentsBaseDir,
+    String? safetyPassword,
   }) async {
     // 1. Validate completely BEFORE touching live DB.
     final decoded = await validateAndDecodeBackup(
@@ -562,12 +569,52 @@ class BackupService {
       password: password,
     );
 
-    // 2. Write safety backup snapshot if requested or available.
+    // 2. Write encrypted safety backup snapshot atomically before touching DB.
     if (safetyBackupFile != null) {
+      final String recoveryKey;
+      if (safetyPassword != null) {
+        if (safetyPassword.length < 6) {
+          throw const BackupException(
+            'Safety backup password must be at least 6 characters long.',
+            code: 'weak_password',
+          );
+        }
+        recoveryKey = safetyPassword;
+      } else {
+        recoveryKey = await _getOrCreateSafetyBackupKey();
+      }
+
       final snapshot = await exportToJsonString(
+        password: recoveryKey,
         attachmentsBaseDir: attachmentsBaseDir,
       );
-      await safetyBackupFile.writeAsString(snapshot, flush: true);
+      await validateAndDecodeBackup(snapshot, password: recoveryKey);
+
+      await safetyBackupFile.parent.create(recursive: true);
+      final tmpFile = File('${safetyBackupFile.path}.tmp');
+      try {
+        await tmpFile.writeAsString(snapshot, flush: true);
+        await tmpFile.rename(safetyBackupFile.path);
+      } catch (_) {
+        if (await tmpFile.exists()) {
+          try {
+            await tmpFile.delete();
+          } catch (_) {}
+        }
+        rethrow;
+      }
+
+      // Clean up stale legacy plaintext snapshot after encrypted write commits.
+      if (safetyBackupFile.path.endsWith('.enc')) {
+        final legacyFile = File(
+          p.join(safetyBackupFile.parent.path, legacySafetyBackupFileName),
+        );
+        if (await legacyFile.exists()) {
+          try {
+            await legacyFile.delete();
+          } catch (_) {}
+        }
+      }
     }
 
     // 3. Atomic full replacement inside a single DB transaction.
@@ -701,20 +748,102 @@ class BackupService {
   Future<File?> getSafetyBackupFile() async {
     try {
       final dir = await getApplicationDocumentsDirectory();
-      final file = File(p.join(dir.path, _safetyFileName));
-      return await file.exists() ? file : null;
+      final encFile = File(p.join(dir.path, safetyBackupFileName));
+      if (await encFile.exists()) return encFile;
+      final legacyFile = File(p.join(dir.path, legacySafetyBackupFileName));
+      return await legacyFile.exists() ? legacyFile : null;
     } catch (_) {
       return null;
     }
   }
 
-  Future<void> restoreSafetyBackup() async {
+  Future<void> restoreSafetyBackup({
+    Directory? attachmentsBaseDir,
+    String? safetyPassword,
+  }) async {
     final file = await getSafetyBackupFile();
     if (file == null) {
-      throw const BackupException('No pre-restore safety backup was found.');
+      throw const BackupException(
+        'No pre-restore safety backup was found.',
+        code: 'safety_backup_missing',
+      );
     }
     final content = await file.readAsString();
-    await restoreFromRawString(content);
+    final isEncrypted = file.path.endsWith('.enc');
+
+    String? key;
+    if (isEncrypted) {
+      try {
+        final dynamic parsed = jsonDecode(content.trim());
+        if (parsed is! Map || parsed['format']?.toString() != encryptedFormat) {
+          throw const BackupException(
+            'Encrypted safety backup format is invalid.',
+            code: 'invalid_safety_backup',
+          );
+        }
+      } on FormatException catch (e) {
+        throw BackupException(
+          'Malformed safety backup JSON: ${e.message}',
+          code: 'invalid_safety_backup',
+        );
+      }
+
+      key = safetyPassword ?? await _getExistingSafetyBackupKey();
+      if (key == null || key.isEmpty) {
+        throw const BackupException(
+          'Safety backup recovery key is missing; cannot decrypt snapshot.',
+          code: 'safety_backup_key_missing',
+        );
+      }
+    }
+
+    // Do not overwrite the safety snapshot while restoring from it.
+    await restoreFromRawString(
+      content,
+      password: key,
+      safetyBackupFile: null,
+      attachmentsBaseDir: attachmentsBaseDir,
+    );
+  }
+
+  Future<void> deleteSafetyBackup() async {
+    final dir = await getApplicationDocumentsDirectory();
+    final candidates = [
+      File(p.join(dir.path, safetyBackupFileName)),
+      File(p.join(dir.path, '$safetyBackupFileName.tmp')),
+      File(p.join(dir.path, legacySafetyBackupFileName)),
+    ];
+    for (final file in candidates) {
+      if (await file.exists()) {
+        await file.delete();
+      }
+    }
+  }
+
+  Future<SharedPreferences> _getPrefs() async {
+    return _prefs ?? await SharedPreferences.getInstance();
+  }
+
+  Future<String?> _getExistingSafetyBackupKey() async {
+    final prefs = await _getPrefs();
+    final existing = prefs.getString(_safetyBackupKeyPref);
+    if (existing == null || existing.isEmpty) return null;
+    return existing;
+  }
+
+  Future<String> _getOrCreateSafetyBackupKey() async {
+    final prefs = await _getPrefs();
+    final existing = prefs.getString(_safetyBackupKeyPref);
+    if (existing != null && existing.isNotEmpty) return existing;
+    final generated = base64UrlEncode(_randomBytes(32));
+    final saved = await prefs.setString(_safetyBackupKeyPref, generated);
+    if (!saved) {
+      throw const BackupException(
+        'Failed to persist safety backup encryption key.',
+        code: 'safety_backup_key_persist_failed',
+      );
+    }
+    return generated;
   }
 
   // ---------------------------------------------------------------------------

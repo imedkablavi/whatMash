@@ -1,9 +1,10 @@
 # WhatMash
 
-**WhatMash** is a private, offline-first personal finance, debt, bank statement reconciliation, and personal task management Android application built with Flutter, Dart, Drift/SQLite, and native Android Kotlin integrations.
+**WhatMash** is an offline-first personal finance, debt, bank statement reconciliation, and personal task management Android application built with Flutter, Dart, Drift/SQLite, and native Android Kotlin integrations.
 
+- **Repository Visibility:** Public GitHub source repository (`https://github.com/imedkablavi/whatMash`) — application runtime data remains strictly local on the device (no backend, no accounts, no telemetry)
 - **Package ID:** `com.whatmash.app`
-- **Current Version:** `2.1.0+7`
+- **Current Version:** `2.1.2+9`
 - **Database Schema:** Drift / SQLite `v6` (`36` tables)
 - **Primary Currencies:** Turkish Lira (`TRY` / `₺`) and US Dollar (`USD` / `$`) — strictly separated in every ledger, report, budget, savings goal, and widget
 - **Interface:** Arabic-first RTL with Turkish (`tr`) LTR localization and Material 3 light/dark/system themes
@@ -146,6 +147,9 @@ flutter test -r compact
 # Companion Node.js LAN diagnostics bridge tests (TLS pin, pairing, CLI, MCP)
 node --test scripts/lan-diagnostics-bridge/test-bridge.mjs
 
+# Companion Node.js LAN update server & key continuity tests
+node --test scripts/lan-update-server/*.test.mjs
+
 # Formatting & static analysis checks
 dart format --output=none --set-exit-if-changed .
 flutter analyze
@@ -241,9 +245,10 @@ Details: [docs/EXCHANGE_RATE_GUIDE.md](docs/EXCHANGE_RATE_GUIDE.md).
 
 - **Zero Telemetry / Zero Cloud:** No analytics SDKs, crash-reporting uploads, or cloud sync.
 - **Opt-In Sensitive Integrations:** SMS monitoring, Notification Listener, LAN Developer Updates, LAN Diagnostics, and TCMB exchange-rate fetches are all OFF / manual by default.
-- **Encrypted Backups:** User-exported encrypted backups use **AES-256-GCM** with **PBKDF2-HMAC-SHA256** (`100,000` iterations), random salt/nonce, inner payload SHA-256, and per-attachment SHA-256 integrity checks.
+- **Encrypted Backups & Pre-Restore Safety Snapshot:** User-exported encrypted backups and pre-restore safety snapshots (`whatmash_pre_restore_safety.whatmash.enc`) use **AES-256-GCM** with **PBKDF2-HMAC-SHA256** (`100,000` iterations), random salt/nonce, inner payload SHA-256, and atomic temp-file writes. Note: the auto-generated safety-snapshot recovery key is stored in Android app-private `SharedPreferences` (`MODE_PRIVATE`), outside SQLite, and is not yet wrapped by hardware-backed Android Keystore.
 - **Honest Data-at-Rest Disclosure:** The live SQLite database (`whatmash.db`), receipt binaries (`receipts/`), and Android `SharedPreferences` rely on Android OS app-private sandbox storage and device file-based encryption (FBE) — **SQLCipher is not bundled**, and receipt files declare `filesEncryptedAtRest = false`.
-- **Known Static-Audit Items:** See [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) for the full list of findings and hardening recommendations (including unbounded decompression guards in statement parsers, PBKDF2 iteration caps on untrusted backup imports, plaintext pre-restore safety snapshot, optional `--http` mode in the LAN update script, receipt magic-byte checks, and App Lock PIN backoff).
+- **Bounded Statement Parsers:** XLSX (central directory + chunked streaming deflate sink), PDF (chunked streaming zlib/raw-deflate sink + stream/line caps), CSV (size/row/column/field limits), and sequential `withData: false` file picking guard against decompression bombs and OOM.
+- **Static-Audit Tracking:** See [docs/SECURITY_AUDIT.md](docs/SECURITY_AUDIT.md) for remediated Phase 1 items (`H-1`, `M-2` safety snapshot, `I-1`) and remaining open Phase 2 items.
 
 ---
 
@@ -311,3 +316,7 @@ See [docs/BUILD_AND_INSTALL.md](docs/BUILD_AND_INSTALL.md) for full details and 
 - [Roadmap](docs/ROADMAP.md) · [Master Roadmap](docs/MASTER_ROADMAP.md)
 - [Changelog](docs/CHANGELOG.md)
 - [Feature Acceptance Report](docs/FEATURE_ACCEPTANCE_REPORT.md)
+- [Comprehensive QA & Hardening Report](docs/QA_COMPREHENSIVE_REPORT.md)
+- [Error Catalog & Installer Mapping](docs/ERROR_CATALOG.md)
+- [LAN Update Troubleshooting](docs/LAN_UPDATE_TROUBLESHOOTING.md)
+- [Financial Integrity Test Matrix](docs/FINANCIAL_INTEGRITY_TEST_MATRIX.md)

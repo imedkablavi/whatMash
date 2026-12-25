@@ -1,5 +1,58 @@
 # Changelog
 
+## 2.1.4+11 — 2026-12-25
+### Fixed (Canonical Balance Scope, Dashboard Semantics, Transfer Commit Gate & Canonical Diagnostics)
+- **Canonical Balance Breakdown & Inclusion Policy (`balance_service.dart`, `bank_account_repository.dart`, `accounts_screen.dart`):**
+  - Extended `AccountBalanceSnapshot` with `postedIncomeMinor`, `postedExpenseMinor`, `transferInMinor`, `transferOutMinor`, `voidedMovementCount`, and `isIncludedInAvailableBalance`.
+  - Added canonical static helpers `isActiveNonArchivedAccount`, `isEligibleForAvailableBalance`, `sumAvailableTotals`, and `sumActiveAccountTotals`.
+  - Partitioned `BankWithAccounts` into `activeAccounts` vs `inactiveOrArchivedAccounts`, guaranteeing `bank.totals == sum(bank.activeAccounts)` and `sum(activeBanks.totals) == availableTotals`. `AccountsScreen` clearly separates inactive/archived accounts and labels inactive banks as excluded from totals.
+- **Dashboard Date-Filter Semantics (`dashboard_screen.dart`, `app_localizations.dart`):**
+  - Replaced misleading period badge on the Current Available Balance card with `الآن` / `Şu an`.
+  - Added separate historical `periodEndBalance` (`asOf: range.end`) when viewing past periods; enforced `BalanceService.isEligibleForAvailableBalance` on the hero balance.
+- **Canonical LAN Diagnostics (`lan_diagnostic_service.dart`):**
+  - Replaced independent balance math in `_toolGetMaskedAccountSummary()` with `BalanceService.computeAllSnapshots(asOf: _clock())`, exposing non-PII `bankSummaries` and `activeAvailableTotals`.
+  - Enriched `_toolGetLatestImportDiagnostics()` with non-PII per-batch `batches` summary counts and `unmatchedTransfers` details.
+- **Strict Transfer Commit Gate (`statement_models.dart`, `statement_import_service.dart`, `statement_import_wizard_screen.dart`, `statement_import_hub_screen.dart`):**
+  - Added `_validateBatchRowsReadyForCommit()` blocking `commitBatch()` from silently skipping unresolved internal transfer rows (`unresolved_internal_transfers`) or non-duplicate pending rows (`unresolved_pending_rows`) and keeping the batch editable.
+  - Preserved duplicate-pending skipping for re-imports of already-committed statements.
+  - Added wizard warning/disable controls and safe hub navigation for legacy committed unmatched transfers.
+- **Tests:** Added `test/financial_ledger_reconciliation_test.dart` and `test/dashboard_balance_semantics_test.dart`; updated `test/statement_import_test.dart` and `test/phase1_import_remediation_test.dart` (`378 passed, 1 skipped, 0 failed`).
+
+## 2.1.3+10 — 2026-12-25
+### Fixed (Forward-Only LAN Update Recovery & Replay Protection)
+- **Forward-Only Rescue Release (`2.1.3+10`):** Recovers devices on `2.1.0+7` that prematurely persisted legacy `lan_update_highest_verified_version_code = 9` (causing `Version replay/rollback rejected: 9 <= 9`) without clearing app data or weakening rollback protection.
+- **Strict Installed vs. Pending State (`update_models.dart`, `manifest_verifier.dart`, `lan_update_service.dart`):**
+  - `highestInstalledVersionCode` advances **only** after verified `install_success` (or verified cold-restart DB check) confirms package ID, exact expected `versionCode`, trusted signing certificate, and healthy SQLite DB.
+  - Pending exception (`authorizedPendingVersionCode`) only bypasses `legacyHighestVerifiedVersionCode` for the exact pending version strictly above the effective installed high-water mark — never bypassing `highestInstalledVersionCode`.
+  - Persisted `pendingInstallAttemptId`, `pendingInstallSessionId`, and `trustedSigningCertSha256` across process restarts (with legacy fallback to production cert `2ebe242a500eb752a3f88fbe221540a694a1d1508b61d352ad8607f1bb9ccfc7` for `2.1.0+7` upgrades).
+- **Fail-Closed Verification & Session Correlation (`lan_update_service.dart`):** Rejects missing/blank `packageId`, `versionCode`, `signingCertSha256`, `trustedSigningCertSha256`, `sessionId`, `attemptId`, and `expectedVersionCode`; guards `prepareAndInstallUpdate()` against concurrent double-taps; watchdog timer no longer forges native status `8`.
+- **Android API-Level Compatibility Guard (`ApkInstallerManager.kt`, `UpdateInstallResultReceiver.kt`, `diagnostic_error.dart`):** Removed `STATUS_FAILURE_TIMEOUT_FALLBACK = 8`; added `mapNativeStatusForApi(status, sdkInt)` and `androidSdkInt` propagation so status `8` is classified as `STATUS_FAILURE_TIMEOUT` only on Android 14+ (API 34+), and `STATUS_UNKNOWN_8` / `update_install_failed` on older API levels.
+- **LAN Publisher `--host` Flag (`scripts/build-and-publish-lan.sh`):** Added optional explicit `--host <ip>` override while preserving all key-continuity checks.
+- **Tests:** Added `test/lan_update_replay_recovery_test.dart` and updated retry/verifier/migration tests (`372 passed, 1 skipped, 0 failed`).
+
+## 2.1.2+9 — 2026-12-25
+### Fixed & Hardened (Final Comprehensive QA & Red-Team Review)
+- **Android PackageInstaller Status Mapping (Code `8` = `STATUS_FAILURE_TIMEOUT`):** Replaced raw boolean launch results and numeric `"8"` error codes with typed `ApkInstallLaunchResult`, canonical app-sandbox checks, per-session `PendingIntent` correlation, `UPSIDE_DOWN_CAKE` SDK-guarded `PackageInstaller.STATUS_*` mapping, bounded FIFO event buffering in `MainActivity.kt` (cleared on `cleanUpFlutterEngine`), fail-closed `_isStaleInstallEvent()`, bounded installer timeout timer, and `DiagnosticErrorCard`.
+- **Structured Error & Diagnostics Taxonomy (`diagnostic_error.dart`, `diagnostic_error_card.dart`):** Canonical `WhatMashErrorCodes`, `DiagnosticSanitizer` (redacting URL userinfo, `Basic`/`Token`/`Cookie`/`X-API-Key`, JSON-quoted secrets, JWTs, emails, Turkish/generic IBANs, Luhn/grouped 13–19 digit cards preserving `WM-` IDs, stack frames, and app-private paths), and localized AR/TR UI.
+- **Dashboard Account Context & Explicit Selection (`dashboard_screen.dart`, `transaction_form_screen.dart`, `transfer_form_screen.dart`):** Quick actions propagate `filter.accountId`; removed silent first-account fallback; added stale-ID warning banner and Bank · Account · Masked · Currency confirmation card; excluded `tx.isVoided` from Dashboard period totals and `_buildMonthlyTrend` (Red-Team `H1`).
+- **Strict Money Parsing & Pure-Integer Formatting (`currency.dart`):** `parseDetailed()`/`parseToMinor()` reject ambiguous single-separator 3-digit inputs (`1,250`/`1.250`), leading-zero thousands (`0.123`), and excess precision (`12.3456`) by default; `format()` avoids IEEE-754 double precision loss.
+- **Future-Dated Balance Separation (`balance_service.dart`):** Separated post-cutoff entries into `futureScheduledDeltaMinor` / `projectedBalanceMinor` with UTC-to-local normalization.
+- **Statement Import Hardening (`statement_import_service.dart`):** Extended `_ensureBatchEditable` across all row-mutation methods and `confirmExceptionalOverride`, blocked `applyInferredOpeningBalanceIfConfirmed` on cancelled/rolled-back batches, hardened `linkUnmatchedTransfer`, and added per-row currency checks in `commitBatch()`.
+- **Expanded QA Suites & Reports:** Added `error_taxonomy_and_installer_test.dart`, `money_parsing_and_dashboard_ux_test.dart`, `comprehensive_ledger_and_clean_start_test.dart`, `fault_injection_qa_test.dart`, `red_team_regression_test.dart`, plus `QA_COMPREHENSIVE_REPORT.md`, `ERROR_CATALOG.md`, `LAN_UPDATE_TROUBLESHOOTING.md`, and `FINANCIAL_INTEGRITY_TEST_MATRIX.md`.
+
+## 2.1.1+8 — 2026-12-25
+### Fixed (Phase 1 Engineering Remediation — Issue #1)
+- **Internal Transfer Approval Bypass (`statement_import_service.dart`):** `commitBatch()` now requires BOTH legs of a `matched_pair` to be explicitly approved, non-excluded, non-reversal, duplicate-resolved, mutually matched, still classified as `internal_transfer`, on valid non-conflicting distinct accounts with matching currency, opposite direction, equal positive amount, and `<= 2` day date difference. Skips safely with audit reason on failure.
+- **Reanalyze After Classification Change (`statement_import_service.dart`, `statement_transfer_matcher.dart`):** `updateRowClassification()` rejects non-editable batches, records audit log, and immediately calls `reanalyzeBatch()`. Non-transfer user classifications clear stale `matched_pair` links.
+- **Voided Transactions & Duplicate Detection (`statement_duplicate_detector.dart`, `transaction_repository.dart`):** Excluded voided transactions from active duplicate checks AND released the SQLite `UNIQUE` `dedupe_key` slot on `voidTransaction()` (preserving original key suffix `__voided_<id>`) so legitimate re-imports succeed while preserving full audit history.
+- **Account & Bank Deletion Protection (`bank_account_repository.dart`, `account_detail_screen.dart`):** Accounts with non-zero opening/current balances, recorded opening dates, or non-manual opening sources (and banks containing them) cannot be ordinarily deleted; deletion dialog displays opening balance, effective date, current balance, and linked record count and defaults to Archive.
+- **Bank Reassignment Lock & Future Opening Date Guard (`bank_account_repository.dart`, `account_form_screen.dart`):** Locked bank reassignment once financial history exists; rejected future opening-balance effective dates (local & UTC) in both UI and repository layers.
+- **Bounded Statement File Processing (`generic_excel_statement_parser.dart`, `pdf_statement_parser.dart`, `generic_csv_statement_parser.dart`, `csv_tokenizer.dart`, `statement_import_wizard_screen.dart`):** Pre-extraction ZIP central directory + chunked streaming deflate sink (defeating lying ZIP headers), chunked streaming PDF zlib/raw-deflate bounds + stream/line/fragment caps, CSV size/row/column/field limits, and sequential `withData: false` file picking.
+- **LAN Update Retry & Version State (`update_models.dart`, `manifest_verifier.dart`, `lan_update_service.dart`):** Replaced premature `highestVerifiedVersionCode` replay blocking with `highestInstalledVersionCode` / `pendingVersionCode` / `lastVerifiedApkSha256`, advancing only after verified `install_success` package/version/cert/DB-integrity checks.
+- **Ed25519 Key Continuity (`keygen.mjs`):** Fail-closed verification requiring matching private/public/embedded-Dart keys; refuses silent trust-root replacement; fresh generation requires `--bootstrap-new-trust-root`.
+- **Verified LAN Server Startup (`verify-live-server.mjs`, `build-and-publish-lan.sh`):** Checks port conflicts without killing unrelated processes, polls live pinned HTTPS `/status`, verifies Ed25519 manifest signature and APK HEAD/SHA-256 before reporting success.
+- **Encrypted Pre-Restore Safety Snapshot (`backup_service.dart`, `backup_restore_screen.dart`):** Atomic AES-256-GCM encrypted `whatmash_pre_restore_safety.whatmash.enc` with verification prior to live DB replacement, auto-cleanup of stale legacy plaintext `.json`, and explicit snapshot delete control.
+
 ## 2.1.0+7 — 2026-12-25
 ### Fixed
 - **Real Ziraat Bankası XLSX Import Repair**:

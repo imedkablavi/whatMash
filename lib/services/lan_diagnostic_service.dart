@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart';
 
 import '../core/diagnostics/ephemeral_tls_cert.dart';
 import '../data/database/app_database.dart';
+import 'balance_service.dart';
 
 /// Immutable snapshot of the active LAN diagnostic session exposed to UI.
 class DiagnosticSessionInfo {
@@ -78,15 +79,18 @@ class LanDiagnosticService {
     DateTime Function()? clock,
     this._maxRequestsPerWindow = defaultMaxRequestsPerWindow,
     this._rateLimitWindow = defaultRateLimitWindow,
-  }) : _clock = clock ?? DateTime.now;
+    BalanceService? balanceService,
+  }) : _clock = clock ?? DateTime.now,
+       _balanceService = balanceService ?? BalanceService(_db);
 
   final AppDatabase _db;
+  final BalanceService _balanceService;
   final String _appVersion;
   final DateTime Function() _clock;
   final int _maxRequestsPerWindow;
   final Duration _rateLimitWindow;
 
-  static const String defaultAppVersion = '2.1.0+7';
+  static const String defaultAppVersion = '2.1.4+11';
   static const int defaultMaxRequestsPerWindow = 60;
   static const Duration defaultRateLimitWindow = Duration(seconds: 60);
   static const int _maxPairAttemptsPerWindow = 10;
@@ -889,64 +893,106 @@ class LanDiagnosticService {
   }
 
   Future<Map<String, Object?>> _toolGetMaskedAccountSummary() async {
-    final accounts = await (_db.select(
-      _db.accounts,
-    )..orderBy([(a) => OrderingTerm.asc(a.id)])).get();
-    final transactions = await (_db.select(
-      _db.transactions,
-    )..where((t) => t.isVoided.equals(false))).get();
-    final transfers = await _db.select(_db.transfers).get();
+    final snapshots = await _balanceService.computeAllSnapshots(asOf: _clock());
+    final ordered = [...snapshots]
+      ..sort((a, b) => a.account.id.compareTo(b.account.id));
 
-    final txDeltaByAccount = <int, int>{};
-    for (final tx in transactions) {
-      final delta = switch (tx.type) {
-        'income' || 'debt_collection' => tx.amountMinor,
-        'expense' || 'debt_repayment' => -tx.amountMinor,
-        _ => 0,
-      };
-      txDeltaByAccount.update(
-        tx.accountId,
-        (value) => value + delta,
-        ifAbsent: () => delta,
-      );
+    // Group non-PII bank summaries using the exact same inclusion policy.
+    final bankAccs = <int, List<AccountBalanceSnapshot>>{};
+    final bankActiveFlag = <int, bool>{};
+    for (final s in ordered) {
+      bankAccs.putIfAbsent(s.bank.id, () => []).add(s);
+      bankActiveFlag[s.bank.id] = s.bank.isActive;
+    }
+    final bankIds = bankAccs.keys.toList()..sort();
+    final bankSummaries = <Map<String, Object?>>[];
+    for (final bankId in bankIds) {
+      final list = bankAccs[bankId]!;
+      var activeCount = 0;
+      var excludedCount = 0;
+      var activeTryMinor = 0;
+      var activeUsdMinor = 0;
+      for (final s in list) {
+        if (BalanceService.isActiveNonArchivedAccount(s.account)) {
+          activeCount++;
+          if (s.account.currency == 'TRY') {
+            activeTryMinor += s.currentBalanceMinor;
+          } else if (s.account.currency == 'USD') {
+            activeUsdMinor += s.currentBalanceMinor;
+          }
+        } else {
+          excludedCount++;
+        }
+      }
+      bankSummaries.add({
+        'bankId': bankId,
+        'isActive': bankActiveFlag[bankId] ?? true,
+        'activeAccountCount': activeCount,
+        'excludedAccountCount': excludedCount,
+        'activeTotalsTryMinor': activeTryMinor,
+        'activeTotalsUsdMinor': activeUsdMinor,
+      });
     }
 
-    final transferDeltaByAccount = <int, int>{};
-    for (final tr in transfers) {
-      transferDeltaByAccount.update(
-        tr.sourceAccountId,
-        (value) => value - tr.sourceAmountMinor,
-        ifAbsent: () => -tr.sourceAmountMinor,
-      );
-      transferDeltaByAccount.update(
-        tr.destinationAccountId,
-        (value) => value + tr.destinationAmountMinor,
-        ifAbsent: () => tr.destinationAmountMinor,
-      );
-    }
+    final availableTotals = BalanceService.sumAvailableTotals(ordered);
 
     // Strictly ZERO bank names, account names, IBANs, or descriptions.
-    final summaries = accounts.map((a) {
-      final currentBalanceMinor =
-          a.openingBalanceMinor +
-          (txDeltaByAccount[a.id] ?? 0) +
-          (transferDeltaByAccount[a.id] ?? 0);
+    final summaries = ordered.map((s) {
       return {
-        'accountId': a.id,
-        'currency': a.currency,
-        'maskedSuffix': _maskSuffix(a.maskedAccountNumber, a.accountIdentifier),
-        'openingBalanceMinor': a.openingBalanceMinor,
-        'currentBalanceMinor': currentBalanceMinor,
-        'openingBalanceSource': a.openingBalanceSource,
-        'isArchived': a.isArchived,
-        'isReconciled': a.lastReconciledAt != null,
+        'accountId': s.account.id,
+        'bankId': s.bank.id,
+        'currency': s.account.currency,
+        'maskedSuffix': _maskSuffix(
+          s.account.maskedAccountNumber,
+          s.account.accountIdentifier,
+        ),
+        'isActive': s.account.isActive,
+        'isArchived': s.account.isArchived,
+        'isIncludedInAvailableBalance': s.isIncludedInAvailableBalance,
+        'openingBalanceMinor': s.openingBalanceMinor,
+        'openingBalanceDate': s.openingBalanceDate?.toUtc().toIso8601String(),
+        'openingBalanceSource': s.openingBalanceSource,
+        'postedIncomeMinor': s.postedIncomeMinor,
+        'postedExpenseMinor': s.postedExpenseMinor,
+        'transferInMinor': s.transferInMinor,
+        'transferOutMinor': s.transferOutMinor,
+        'postedDeltaMinor': s.postedDeltaMinor,
+        'voidedMovementCount': s.voidedMovementCount,
+        'preAnchorMovementCount': s.preAnchorMovementCount,
+        'futureScheduledDeltaMinor': s.futureScheduledDeltaMinor,
+        'futureScheduledMovementCount': s.futureScheduledMovementCount,
+        'currentBalanceMinor': s.currentBalanceMinor,
+        'projectedBalanceMinor': s.projectedBalanceMinor,
+        'lastStatementBalanceMinor': s.lastStatementBalanceMinor,
+        'lastStatementBalanceDate': s.lastStatementBalanceDate
+            ?.toUtc()
+            .toIso8601String(),
+        'reconciliationDifferenceMinor': s.reconciliationDifferenceMinor,
+        'isReconciled': s.isReconciled,
       };
     }).toList();
 
-    return {'accountCount': summaries.length, 'accounts': summaries};
+    return {
+      'accountCount': summaries.length,
+      'accounts': summaries,
+      'bankSummaries': bankSummaries,
+      'activeAvailableTotals': {
+        'tryMinor': availableTotals.tryMinor,
+        'usdMinor': availableTotals.usdMinor,
+      },
+    };
   }
 
   Future<Map<String, Object?>> _toolGetLatestImportDiagnostics() async {
+    final batches =
+        await (_db.select(_db.statementImportBatches)
+              ..orderBy([
+                (b) => OrderingTerm.desc(b.createdAt),
+                (b) => OrderingTerm.desc(b.id),
+              ])
+              ..limit(20))
+            .get();
+
     final files =
         await (_db.select(_db.statementImportFiles)
               ..orderBy([
@@ -965,6 +1011,85 @@ class LanDiagnosticService {
       for (final r in rowCountRows) r.read<int>('file_id'): r.read<int>('c'),
     };
 
+    final batchStatusRows = await _db.customSelect('''
+          SELECT f.batch_id AS batch_id,
+                 SUM(CASE WHEN r.approval_status = 'approved' THEN 1 ELSE 0 END) AS approved_rows,
+                 SUM(CASE WHEN r.approval_status = 'pending' THEN 1 ELSE 0 END) AS pending_rows,
+                 SUM(CASE WHEN r.approval_status = 'excluded' THEN 1 ELSE 0 END) AS excluded_rows,
+                 SUM(CASE WHEN r.transfer_match_status = 'matched_pair' THEN 1 ELSE 0 END) AS matched_pair_rows,
+                 SUM(CASE WHEN r.transfer_match_status = 'unmatched_candidate' THEN 1 ELSE 0 END) AS unmatched_rows
+          FROM statement_import_rows r
+          JOIN statement_import_files f ON f.id = r.file_id
+          GROUP BY f.batch_id
+        ''').get();
+    final batchStatsById = {
+      for (final r in batchStatusRows) r.read<int>('batch_id'): r,
+    };
+
+    final batchSummaries = batches.map((b) {
+      final stat = batchStatsById[b.id];
+      return {
+        'batchId': b.id,
+        'status': b.status,
+        'totalFiles': b.totalFiles,
+        'totalRows': b.totalRows,
+        'committedRows': b.committedRows,
+        'skippedRows': b.skippedRows,
+        'approvedRows': stat?.read<int>('approved_rows') ?? 0,
+        'pendingRows': stat?.read<int>('pending_rows') ?? 0,
+        'excludedRows': stat?.read<int>('excluded_rows') ?? 0,
+        'matchedTransferPairs':
+            (stat?.read<int>('matched_pair_rows') ?? 0) ~/ 2,
+        'unmatchedTransferCandidates': stat?.read<int>('unmatched_rows') ?? 0,
+      };
+    }).toList();
+
+    final unmatchedRows =
+        await (_db.select(_db.statementImportRows)
+              ..where(
+                (r) => r.transferMatchStatus.equals('unmatched_candidate'),
+              )
+              ..orderBy([(r) => OrderingTerm.desc(r.id)])
+              ..limit(50))
+            .get();
+    final fileMap = <int, StatementImportFile>{
+      for (final f in await _db.select(_db.statementImportFiles).get()) f.id: f,
+    };
+    final batchMap = <int, StatementImportBatche>{
+      for (final b in batches) b.id: b,
+    };
+    final accountMap = <int, Account>{
+      for (final a in await _db.select(_db.accounts).get()) a.id: a,
+    };
+
+    final unmatchedTransfers = unmatchedRows.map((row) {
+      final file = fileMap[row.fileId];
+      final batch = file != null ? batchMap[file.batchId] : null;
+      final acc = file?.selectedAccountId != null
+          ? accountMap[file!.selectedAccountId!]
+          : null;
+      final credit = row.creditMinor ?? 0;
+      final debit = row.debitMinor ?? 0;
+      final signedAmountMinor = credit > 0 && debit == 0
+          ? credit
+          : (debit > 0 && credit == 0 ? -debit : 0);
+      return {
+        'rowId': row.id,
+        'batchId': file?.batchId,
+        'batchStatus': batch?.status,
+        'fileId': row.fileId,
+        'accountId': file?.selectedAccountId,
+        'maskedSuffix': acc != null
+            ? _maskSuffix(acc.maskedAccountNumber, acc.accountIdentifier)
+            : 'none',
+        'currency': file?.selectedCurrency ?? row.currency,
+        'transactionDate': row.transactionDate?.toUtc().toIso8601String(),
+        'signedAmountMinor': signedAmountMinor,
+        'approvalStatus': row.approvalStatus,
+        'linkedDestinationAccountId': row.transferDestinationAccountId,
+      };
+    }).toList();
+
     // Strictly ZERO file names, account identifiers, or raw descriptions.
     final diagnostics = files.map((f) {
       return {
@@ -979,7 +1104,12 @@ class LanDiagnosticService {
       };
     }).toList();
 
-    return {'fileCount': diagnostics.length, 'files': diagnostics};
+    return {
+      'fileCount': diagnostics.length,
+      'files': diagnostics,
+      'batches': batchSummaries,
+      'unmatchedTransfers': unmatchedTransfers,
+    };
   }
 
   Future<Map<String, Object?>> _toolValidateStatementBalanceChain() async {

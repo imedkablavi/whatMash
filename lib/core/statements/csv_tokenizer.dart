@@ -148,6 +148,19 @@ int _countUnquotedDelimiter(String line, String delimiter) {
   return count;
 }
 
+/// Default hard bounds for CSV parsing to prevent OOM on hostile inputs.
+const int maxCsvRows = 50000;
+const int maxCsvColumns = 128;
+const int maxCsvFieldLength = 16384;
+
+/// Output of bounded CSV tokenization.
+class CsvParseResult {
+  const CsvParseResult({required this.rows, this.warnings = const []});
+
+  final List<List<String>> rows;
+  final List<String> warnings;
+}
+
 /// Detects the most consistent CSV delimiter (`;`, `,`, or `\t`) across top rows.
 ///
 /// Accounts for Turkish decimal commas (e.g. `1.250,50`) inside `;`- or
@@ -155,7 +168,8 @@ int _countUnquotedDelimiter(String line, String delimiter) {
 /// row consistency and delimiter frequency.
 String detectDelimiter(String text) {
   const candidates = [';', '\t', ','];
-  final lines = text
+  final sample = text.length > 65536 ? text.substring(0, 65536) : text;
+  final lines = sample
       .replaceAll('\r\n', '\n')
       .replaceAll('\r', '\n')
       .split('\n')
@@ -269,9 +283,16 @@ List<String> _splitSingleLineRespectingQuotes(String line, String delimiter) {
 }
 
 /// Full RFC-4180 CSV parser supporting quoted fields, escaped quotes (`""`),
-/// and embedded newlines. Drops completely empty lines.
-List<List<String>> parseCsvRows(String text, {String? delimiter}) {
-  if (text.isEmpty) return const [];
+/// and embedded newlines. Drops completely empty lines and enforces hard
+/// bounds on row count, column count, and field length.
+CsvParseResult parseCsvRowsBounded(
+  String text, {
+  String? delimiter,
+  int maxRows = maxCsvRows,
+  int maxColumns = maxCsvColumns,
+  int maxFieldLength = maxCsvFieldLength,
+}) {
+  if (text.isEmpty) return const CsvParseResult(rows: []);
   final sep = delimiter ?? detectDelimiter(text);
   final sepUnit = sep.codeUnitAt(0);
 
@@ -282,7 +303,17 @@ List<List<String>> parseCsvRows(String text, {String? delimiter}) {
   var i = 0;
   final len = text.length;
 
+  void writeCodeUnit(int code) {
+    if (field.length >= maxFieldLength) {
+      throw const _CsvLimitException('csv_field_limit_exceeded');
+    }
+    field.writeCharCode(code);
+  }
+
   void finishField() {
+    if (currentRow.length >= maxColumns) {
+      throw const _CsvLimitException('csv_column_limit_exceeded');
+    }
     currentRow.add(field.toString().trim());
     field.clear();
   }
@@ -291,56 +322,77 @@ List<List<String>> parseCsvRows(String text, {String? delimiter}) {
     finishField();
     final hasContent = currentRow.any((cell) => cell.isNotEmpty);
     if (hasContent) {
+      if (rows.length >= maxRows) {
+        throw const _CsvLimitException('csv_row_limit_exceeded');
+      }
       rows.add(currentRow);
     }
     currentRow = <String>[];
   }
 
-  while (i < len) {
-    final code = text.codeUnitAt(i);
-    if (inQuotes) {
-      if (code == 0x22 /* " */ ) {
-        if (i + 1 < len && text.codeUnitAt(i + 1) == 0x22) {
-          field.write('"');
-          i += 2;
+  try {
+    while (i < len) {
+      final code = text.codeUnitAt(i);
+      if (inQuotes) {
+        if (code == 0x22 /* " */ ) {
+          if (i + 1 < len && text.codeUnitAt(i + 1) == 0x22) {
+            if (field.length >= maxFieldLength) {
+              throw const _CsvLimitException('csv_field_limit_exceeded');
+            }
+            field.write('"');
+            i += 2;
+          } else {
+            inQuotes = false;
+            i++;
+          }
         } else {
-          inQuotes = false;
+          writeCodeUnit(code);
           i++;
         }
+        continue;
+      }
+
+      if (code == 0x22 /* " */ && field.isEmpty) {
+        inQuotes = true;
+        i++;
+      } else if (code == sepUnit) {
+        finishField();
+        i++;
+      } else if (code == 0x0D /* \r */ ) {
+        finishRow();
+        if (i + 1 < len && text.codeUnitAt(i + 1) == 0x0A /* \n */ ) {
+          i += 2;
+        } else {
+          i++;
+        }
+      } else if (code == 0x0A /* \n */ ) {
+        finishRow();
+        i++;
       } else {
-        field.writeCharCode(code);
+        writeCodeUnit(code);
         i++;
       }
-      continue;
     }
 
-    if (code == 0x22 /* " */ && field.isEmpty) {
-      inQuotes = true;
-      i++;
-    } else if (code == sepUnit) {
-      finishField();
-      i++;
-    } else if (code == 0x0D /* \r */ ) {
+    if (field.isNotEmpty || currentRow.isNotEmpty) {
       finishRow();
-      if (i + 1 < len && text.codeUnitAt(i + 1) == 0x0A /* \n */ ) {
-        i += 2;
-      } else {
-        i++;
-      }
-    } else if (code == 0x0A /* \n */ ) {
-      finishRow();
-      i++;
-    } else {
-      field.writeCharCode(code);
-      i++;
     }
+  } on _CsvLimitException catch (e) {
+    return CsvParseResult(rows: const [], warnings: [e.warning]);
   }
 
-  if (field.isNotEmpty || currentRow.isNotEmpty) {
-    finishRow();
-  }
+  return CsvParseResult(rows: rows);
+}
 
-  return rows;
+class _CsvLimitException implements Exception {
+  const _CsvLimitException(this.warning);
+  final String warning;
+}
+
+/// Full RFC-4180 CSV parser supporting quoted fields, escaped quotes (`""`),
+/// and embedded newlines. Drops completely empty lines.
+List<List<String>> parseCsvRows(String text, {String? delimiter}) {
+  return parseCsvRowsBounded(text, delimiter: delimiter).rows;
 }
 
 final RegExp _dmyRegex = RegExp(

@@ -402,13 +402,21 @@ void main() {
           expect(root['format'], BackupService.plainFormat);
           expect(root['schemaVersion'], BackupService.currentSchemaVersion);
 
-          final safetyFile = File(p.join(tempDir.path, 'safety.json'));
+          final safetyFile = File(
+            p.join(tempDir.path, BackupService.safetyBackupFileName),
+          );
           final dstBackup = BackupService(dstDb);
           await dstBackup.restoreFromRawString(
             plainJson,
             safetyBackupFile: safetyFile,
+            safetyPassword: 'TestSafetyPassword#2026',
           );
           expect(await safetyFile.exists(), isTrue);
+          final safetyContent = await safetyFile.readAsString();
+          final safetyEnvelope =
+              jsonDecode(safetyContent) as Map<String, dynamic>;
+          expect(safetyEnvelope['format'], BackupService.encryptedFormat);
+          expect(safetyContent, isNot(contains('"banks"')));
 
           final dstBankRepo = BankAccountRepository(dstDb);
           final dstDebtRepo = DebtRepository(dstDb);

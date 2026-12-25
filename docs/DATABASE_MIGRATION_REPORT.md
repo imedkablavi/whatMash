@@ -1,7 +1,7 @@
 # WhatMash — Database Migration & Backup Validation Report
 
-**Current Schema Version:** `v5`  
-**Total Tables:** `34` (additive evolution from `v1` 13 tables → `v2` 18 → `v3` 23 → `v4` 26 → `v5` 34)  
+**Current Schema Version:** `v6`  
+**Total Tables:** `36` (additive evolution from `v1` 13 tables → `v2` 18 → `v3` 23 → `v4` 26 → `v5` 34 → `v6` 36)  
 **Foreign Keys:** Enforced (`PRAGMA foreign_keys = ON`)  
 **Journal Mode:** `WAL`
 

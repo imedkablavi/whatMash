@@ -33,20 +33,33 @@ class ManifestVerificationResult {
     this.errorCode,
     this.errorMessage,
     this.manifest,
+    this.usedPendingAuthorization = false,
   });
 
-  const ManifestVerificationResult.valid(UpdateManifest manifest)
-    : this._(isValid: true, manifest: manifest);
+  const ManifestVerificationResult.valid(
+    UpdateManifest manifest, {
+    bool usedPendingAuthorization = false,
+  }) : this._(
+         isValid: true,
+         manifest: manifest,
+         usedPendingAuthorization: usedPendingAuthorization,
+       );
 
   const ManifestVerificationResult.invalid({
     required String errorCode,
     required String errorMessage,
-  }) : this._(isValid: false, errorCode: errorCode, errorMessage: errorMessage);
+  }) : this._(
+         isValid: false,
+         errorCode: errorCode,
+         errorMessage: errorMessage,
+         usedPendingAuthorization: false,
+       );
 
   final bool isValid;
   final String? errorCode;
   final String? errorMessage;
   final UpdateManifest? manifest;
+  final bool usedPendingAuthorization;
 }
 
 class ManifestVerifier {
@@ -62,11 +75,28 @@ class ManifestVerifier {
   static final RegExp _sha256HexRegex = RegExp(r'^[0-9a-fA-F]{64}$');
   static final RegExp _whitespaceOrCtrlRegex = RegExp(r'[\s\x00-\x1f\x7f]');
 
+  /// Verifies a raw manifest JSON map against Ed25519 signature, package ID,
+  /// channel, downgrade/replay protection, compatibility, size, SHA-256, and
+  /// safe filename/endpoint constraints.
+  ///
+  /// Callers should pass `settings.highestInstalledVersionCode` as
+  /// [highestInstalledVersionCode] so already-installed versions cannot be
+  /// replayed. No pending exception may bypass [highestInstalledVersionCode].
+  ///
+  /// When retrying an unfinished pending update against a legacy
+  /// [legacyHighestVerifiedVersionCode] high-water mark, pass
+  /// `settings.pendingVersionCode` as [authorizedPendingVersionCode]; only
+  /// that exact version (when strictly greater than the effective installed
+  /// high-water mark) receives the pending exception.
   Future<ManifestVerificationResult> verify({
     required Map<String, dynamic> rawManifest,
     required int installedVersionCode,
-    required int highestVerifiedVersionCode,
+    int? highestInstalledVersionCode,
+    @Deprecated('Use highestInstalledVersionCode instead.')
+    int? highestVerifiedVersionCode,
     String? expectedChannel,
+    int? authorizedPendingVersionCode,
+    int legacyHighestVerifiedVersionCode = 0,
   }) async {
     final UpdateManifest manifest;
     try {
@@ -133,11 +163,33 @@ class ManifestVerifier {
       );
     }
 
-    if (manifest.versionCode <= highestVerifiedVersionCode) {
+    final installedHighWater =
+        highestInstalledVersionCode ?? highestVerifiedVersionCode ?? 0;
+    final effectiveInstalledHighWater =
+        installedVersionCode > installedHighWater
+        ? installedVersionCode
+        : installedHighWater;
+
+    if (manifest.versionCode <= installedHighWater) {
       return ManifestVerificationResult.invalid(
         errorCode: 'replay_rejected',
         errorMessage:
-            'Version replay/rollback rejected: ${manifest.versionCode} <= $highestVerifiedVersionCode.',
+            'Version replay/rollback rejected: ${manifest.versionCode} <= $installedHighWater.',
+      );
+    }
+
+    final isExactAuthorizedPending =
+        authorizedPendingVersionCode != null &&
+        manifest.versionCode == authorizedPendingVersionCode &&
+        manifest.versionCode > effectiveInstalledHighWater;
+
+    if (legacyHighestVerifiedVersionCode > installedHighWater &&
+        manifest.versionCode <= legacyHighestVerifiedVersionCode &&
+        !isExactAuthorizedPending) {
+      return ManifestVerificationResult.invalid(
+        errorCode: 'replay_rejected',
+        errorMessage:
+            'Version replay/rollback rejected: ${manifest.versionCode} <= $legacyHighestVerifiedVersionCode.',
       );
     }
 
@@ -190,7 +242,10 @@ class ManifestVerifier {
       );
     }
 
-    return ManifestVerificationResult.valid(manifest);
+    return ManifestVerificationResult.valid(
+      manifest,
+      usedPendingAuthorization: isExactAuthorizedPending,
+    );
   }
 
   Future<bool> _verifyEd25519Signature(UpdateManifest manifest) async {

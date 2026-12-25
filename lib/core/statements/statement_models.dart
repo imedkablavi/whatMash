@@ -372,6 +372,8 @@ class ImportPreviewSummary {
     required this.conflictFilesCount,
     required this.discrepancyFilesCount,
     required this.canCommitNormally,
+    this.unresolvedInternalTransfersCount = 0,
+    this.pendingReviewRowsCount = 0,
     this.blockingReasons = const [],
   });
 
@@ -390,6 +392,8 @@ class ImportPreviewSummary {
   final int duplicateCandidatesCount;
   final int conflictFilesCount;
   final int discrepancyFilesCount;
+  final int unresolvedInternalTransfersCount;
+  final int pendingReviewRowsCount;
   final bool canCommitNormally;
   final List<String> blockingReasons;
 }
