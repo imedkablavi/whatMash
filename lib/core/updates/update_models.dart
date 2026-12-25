@@ -274,8 +274,74 @@ class LanUpdateSettings {
     this.manualCertPinSha256,
     this.lastCheckedAt,
     this.lastInstalledAt,
+    @Deprecated(
+      'Legacy field kept for backward compatibility only. '
+      'Use highestInstalledVersionCode; manifest verification must NOT block '
+      'retrying unfinished updates.',
+    )
     this.highestVerifiedVersionCode = 0,
+    this.highestInstalledVersionCode = 0,
+    this.pendingVersionCode,
+    this.lastVerifiedApkSha256,
   });
+
+  factory LanUpdateSettings.fromJson(Map<String, dynamic> json) {
+    int parseInt(dynamic raw, int fallback) {
+      if (raw is int) return raw;
+      if (raw is num) return raw.toInt();
+      if (raw is String) return int.tryParse(raw) ?? fallback;
+      return fallback;
+    }
+
+    int? parseNullableInt(dynamic raw) {
+      if (raw == null) return null;
+      if (raw is int) return raw;
+      if (raw is num) return raw.toInt();
+      if (raw is String) return int.tryParse(raw);
+      return null;
+    }
+
+    String? parseNullableString(dynamic raw) {
+      if (raw is! String) return null;
+      final trimmed = raw.trim();
+      return trimmed.isEmpty ? null : trimmed;
+    }
+
+    DateTime? parseDate(dynamic raw) {
+      if (raw is! String) return null;
+      return DateTime.tryParse(raw);
+    }
+
+    final rawPort = parseInt(json['manualPort'], 8443);
+    final rawHighestVerified = parseInt(json['highestVerifiedVersionCode'], 0);
+    final rawHighestInstalled = parseInt(
+      json['highestInstalledVersionCode'],
+      0,
+    );
+    final rawPending = parseNullableInt(json['pendingVersionCode']);
+
+    return LanUpdateSettings(
+      channel: UpdateChannel.fromWire(json['channel']?.toString()),
+      autoCheckOnOpen: json['autoCheckOnOpen'] == true,
+      autoDownloadOnWifi: json['autoDownloadOnWifi'] == true,
+      manualHost: parseNullableString(json['manualHost']),
+      manualPort: (rawPort > 0 && rawPort <= 65535) ? rawPort : 8443,
+      manualUseHttp: json['manualUseHttp'] == true,
+      manualCertPinSha256: parseNullableString(json['manualCertPinSha256']),
+      lastCheckedAt: parseDate(json['lastCheckedAt']),
+      lastInstalledAt: parseDate(json['lastInstalledAt']),
+      highestVerifiedVersionCode: rawHighestVerified < 0
+          ? 0
+          : rawHighestVerified,
+      highestInstalledVersionCode: rawHighestInstalled < 0
+          ? 0
+          : rawHighestInstalled,
+      pendingVersionCode: (rawPending != null && rawPending > 0)
+          ? rawPending
+          : null,
+      lastVerifiedApkSha256: parseNullableString(json['lastVerifiedApkSha256']),
+    );
+  }
 
   final UpdateChannel channel;
   final bool autoCheckOnOpen;
@@ -286,7 +352,21 @@ class LanUpdateSettings {
   final String? manualCertPinSha256;
   final DateTime? lastCheckedAt;
   final DateTime? lastInstalledAt;
+
+  /// Deprecated/legacy field kept for backward compatibility only.
+  /// It is NOT used to block retrying unfinished updates.
   final int highestVerifiedVersionCode;
+
+  /// Highest versionCode that has actually been verified as installed after
+  /// install_success checks (package ID, version match, signing cert, DB health).
+  final int highestInstalledVersionCode;
+
+  /// VersionCode of an update whose manifest/download is pending installation.
+  /// Does not block retrying the same release if download or install fails.
+  final int? pendingVersionCode;
+
+  /// SHA-256 hex digest of the most recently downloaded and verified APK.
+  final String? lastVerifiedApkSha256;
 
   bool get hasManualServer =>
       manualHost != null &&
@@ -304,6 +384,22 @@ class LanUpdateSettings {
     return '$scheme://$formattedHost:$manualPort';
   }
 
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'channel': channel.wireValue,
+    'autoCheckOnOpen': autoCheckOnOpen,
+    'autoDownloadOnWifi': autoDownloadOnWifi,
+    'manualHost': manualHost,
+    'manualPort': manualPort,
+    'manualUseHttp': manualUseHttp,
+    'manualCertPinSha256': manualCertPinSha256,
+    'lastCheckedAt': lastCheckedAt?.toUtc().toIso8601String(),
+    'lastInstalledAt': lastInstalledAt?.toUtc().toIso8601String(),
+    'highestVerifiedVersionCode': highestVerifiedVersionCode,
+    'highestInstalledVersionCode': highestInstalledVersionCode,
+    'pendingVersionCode': pendingVersionCode,
+    'lastVerifiedApkSha256': lastVerifiedApkSha256,
+  };
+
   LanUpdateSettings copyWith({
     UpdateChannel? channel,
     bool? autoCheckOnOpen,
@@ -319,6 +415,11 @@ class LanUpdateSettings {
     DateTime? lastInstalledAt,
     bool clearLastInstalledAt = false,
     int? highestVerifiedVersionCode,
+    int? highestInstalledVersionCode,
+    int? pendingVersionCode,
+    bool clearPendingVersionCode = false,
+    String? lastVerifiedApkSha256,
+    bool clearLastVerifiedApkSha256 = false,
   }) {
     return LanUpdateSettings(
       channel: channel ?? this.channel,
@@ -340,6 +441,14 @@ class LanUpdateSettings {
           : (lastInstalledAt ?? this.lastInstalledAt),
       highestVerifiedVersionCode:
           highestVerifiedVersionCode ?? this.highestVerifiedVersionCode,
+      highestInstalledVersionCode:
+          highestInstalledVersionCode ?? this.highestInstalledVersionCode,
+      pendingVersionCode: clearPendingVersionCode
+          ? null
+          : (pendingVersionCode ?? this.pendingVersionCode),
+      lastVerifiedApkSha256: clearLastVerifiedApkSha256
+          ? null
+          : (lastVerifiedApkSha256 ?? this.lastVerifiedApkSha256),
     );
   }
 }

@@ -75,6 +75,12 @@ class LanUpdateService {
   static const String _prefLastInstalledAt = 'lan_update_last_installed_at';
   static const String _prefHighestVerifiedVersionCode =
       'lan_update_highest_verified_version_code';
+  static const String _prefHighestInstalledVersionCode =
+      'lan_update_highest_installed_version_code';
+  static const String _prefPendingVersionCode =
+      'lan_update_pending_version_code';
+  static const String _prefLastVerifiedApkSha256 =
+      'lan_update_last_verified_apk_sha256';
   static const String _prefPreUpdateBackupKey =
       'lan_update_pre_update_backup_key';
   static const String _settingPendingUpdateVersionCode =
@@ -193,6 +199,10 @@ class LanUpdateService {
     final lastCheckedStr = prefs.getString(_prefLastCheckedAt);
     final lastInstalledStr = prefs.getString(_prefLastInstalledAt);
     final highestCode = prefs.getInt(_prefHighestVerifiedVersionCode) ?? 0;
+    final highestInstalledCode =
+        prefs.getInt(_prefHighestInstalledVersionCode) ?? 0;
+    final pendingVersionCode = prefs.getInt(_prefPendingVersionCode);
+    final lastVerifiedApkSha256 = prefs.getString(_prefLastVerifiedApkSha256);
 
     final loaded = LanUpdateSettings(
       channel: channel,
@@ -214,6 +224,17 @@ class LanUpdateService {
           ? DateTime.tryParse(lastInstalledStr)
           : null,
       highestVerifiedVersionCode: highestCode < 0 ? 0 : highestCode,
+      highestInstalledVersionCode: highestInstalledCode < 0
+          ? 0
+          : highestInstalledCode,
+      pendingVersionCode: (pendingVersionCode != null && pendingVersionCode > 0)
+          ? pendingVersionCode
+          : null,
+      lastVerifiedApkSha256:
+          (lastVerifiedApkSha256 != null &&
+              lastVerifiedApkSha256.trim().isNotEmpty)
+          ? lastVerifiedApkSha256.trim()
+          : null,
     );
 
     _emit(
@@ -274,6 +295,27 @@ class LanUpdateService {
       _prefHighestVerifiedVersionCode,
       settings.highestVerifiedVersionCode,
     );
+    await prefs.setInt(
+      _prefHighestInstalledVersionCode,
+      settings.highestInstalledVersionCode,
+    );
+
+    if (settings.pendingVersionCode != null &&
+        settings.pendingVersionCode! > 0) {
+      await prefs.setInt(_prefPendingVersionCode, settings.pendingVersionCode!);
+    } else {
+      await prefs.remove(_prefPendingVersionCode);
+    }
+
+    if (settings.lastVerifiedApkSha256 != null &&
+        settings.lastVerifiedApkSha256!.trim().isNotEmpty) {
+      await prefs.setString(
+        _prefLastVerifiedApkSha256,
+        settings.lastVerifiedApkSha256!.trim(),
+      );
+    } else {
+      await prefs.remove(_prefLastVerifiedApkSha256);
+    }
 
     final previous = state.settings;
     final endpointChanged =
@@ -615,7 +657,7 @@ class LanUpdateService {
       final verification = await _manifestVerifier.verify(
         rawManifest: decoded,
         installedVersionCode: installed.versionCode,
-        highestVerifiedVersionCode: settings.highestVerifiedVersionCode,
+        highestVerifiedVersionCode: settings.highestInstalledVersionCode,
         expectedChannel: channelName,
       );
 
@@ -647,10 +689,7 @@ class LanUpdateService {
       final manifest = verification.manifest!;
       final updatedSettings = settings.copyWith(
         lastCheckedAt: now,
-        highestVerifiedVersionCode:
-            manifest.versionCode > settings.highestVerifiedVersionCode
-            ? manifest.versionCode
-            : settings.highestVerifiedVersionCode,
+        pendingVersionCode: manifest.versionCode,
       );
       await saveSettings(updatedSettings);
 
@@ -982,10 +1021,17 @@ class LanUpdateService {
       await partFile.rename(finalFile.path);
       partFile = null;
 
+      final updatedSettings = settings.copyWith(
+        pendingVersionCode: manifest.versionCode,
+        lastVerifiedApkSha256: manifest.sha256.toLowerCase(),
+      );
+      await saveSettings(updatedSettings);
+
       final canInstall = await _nativeBridge.canRequestPackageInstalls();
       _emit(
         state.copyWith(
           stage: UpdateStage.readyToInstall,
+          settings: updatedSettings,
           downloadedApkPath: finalFile.path,
           bytesReceived: manifest.apkFileSize,
           totalBytes: manifest.apkFileSize,
@@ -1231,24 +1277,107 @@ class LanUpdateService {
         break;
 
       case 'install_success':
+        final currentInstalled = await _nativeBridge.getInstalledAppInfo();
+        final currentSettings = state.settings;
+        int? expectedVersionCode =
+            currentSettings.pendingVersionCode ??
+            state.availableManifest?.versionCode;
+        if (expectedVersionCode == null) {
+          final pendingRow =
+              await (_db.select(_db.appSettings)..where(
+                    (s) => s.key.equals(_settingPendingUpdateVersionCode),
+                  ))
+                  .getSingleOrNull();
+          expectedVersionCode = int.tryParse(pendingRow?.value.trim() ?? '');
+        }
+
+        if (currentInstalled == null ||
+            currentInstalled.packageId.isEmpty ||
+            currentInstalled.packageId != UpdatePublicKey.expectedPackageId) {
+          _emit(
+            state.copyWith(
+              stage: UpdateStage.error,
+              errorCode: 'wrong_package_id',
+              errorMessage:
+                  'Installed package ID "${currentInstalled?.packageId ?? ''}" '
+                  'does not match "${UpdatePublicKey.expectedPackageId}".',
+            ),
+          );
+          break;
+        }
+
+        if (expectedVersionCode != null &&
+            currentInstalled.versionCode != expectedVersionCode) {
+          _emit(
+            state.copyWith(
+              stage: UpdateStage.error,
+              errorCode: 'install_version_mismatch',
+              errorMessage:
+                  'Installer reported success, but installed versionCode '
+                  '(${currentInstalled.versionCode}) does not match expected '
+                  '($expectedVersionCode).',
+            ),
+          );
+          break;
+        }
+
+        final installedCert = normalizeSha256(
+          currentInstalled.signingCertSha256,
+        );
+        final previousCert = normalizeSha256(
+          state.installedInfo?.signingCertSha256,
+        );
+        if (installedCert != null &&
+            previousCert != null &&
+            !_constantTimeEquals(installedCert, previousCert)) {
+          _emit(
+            state.copyWith(
+              stage: UpdateStage.error,
+              errorCode: 'signing_cert_mismatch',
+              errorMessage:
+                  'Installed APK signing certificate does not match the previous build.',
+            ),
+          );
+          break;
+        }
+
+        final dbHealthy = await verifyPostUpdateDatabaseIntegrity(
+          clearPendingIfHealthy: false,
+        );
+        if (!dbHealthy) {
+          break;
+        }
+
         final existingApk = state.downloadedApkPath;
         if (existingApk != null && existingApk.isNotEmpty) {
           await _safeDeleteFile(File(existingApk));
         }
+
+        await (_db.delete(
+          _db.appSettings,
+        )..where((s) => s.key.equals(_settingPendingUpdateVersionCode))).go();
+
         final now = DateTime.now().toUtc();
-        final settings = state.settings.copyWith(lastInstalledAt: now);
-        await saveSettings(settings);
+        final updatedSettings = currentSettings.copyWith(
+          highestInstalledVersionCode: max(
+            currentSettings.highestInstalledVersionCode,
+            currentInstalled.versionCode,
+          ),
+          lastInstalledAt: now,
+          clearPendingVersionCode: true,
+        );
+        await saveSettings(updatedSettings);
         _emit(
           state.copyWith(
             stage: UpdateStage.installed,
-            settings: settings,
+            settings: updatedSettings,
+            installedInfo: currentInstalled,
             lastInstalledAt: now,
             clearDownloadedApkPath: true,
             clearAvailableManifest: true,
             clearError: true,
           ),
         );
-        await verifyPostUpdateDatabaseIntegrity();
         break;
 
       case 'install_cancelled':
@@ -1282,7 +1411,14 @@ class LanUpdateService {
 
   /// Verifies SQLite integrity, foreign key consistency, and schema migration
   /// state after an update without ever overwriting or deleting the active DB.
-  Future<bool> verifyPostUpdateDatabaseIntegrity() async {
+  ///
+  /// When [clearPendingIfHealthy] is true, any pending DB marker is cleared on
+  /// a healthy DB, but `lastInstalledAt` and `highestInstalledVersionCode` are
+  /// only advanced when the currently installed package/version matches the
+  /// pending version code.
+  Future<bool> verifyPostUpdateDatabaseIntegrity({
+    bool clearPendingIfHealthy = true,
+  }) async {
     try {
       final integrityRows = await _db
           .customSelect('PRAGMA integrity_check')
@@ -1303,26 +1439,50 @@ class LanUpdateService {
       final isHealthy = integrityOk && fkOk && migrationOk;
 
       if (isHealthy) {
-        final pending =
-            await (_db.select(
+        if (clearPendingIfHealthy) {
+          final pending =
+              await (_db.select(_db.appSettings)..where(
+                    (s) => s.key.equals(_settingPendingUpdateVersionCode),
+                  ))
+                  .getSingleOrNull();
+          if (pending != null) {
+            final pendingVersionCode = int.tryParse(pending.value.trim());
+            await (_db.delete(
                   _db.appSettings,
                 )..where((s) => s.key.equals(_settingPendingUpdateVersionCode)))
-                .getSingleOrNull();
-        if (pending != null) {
-          await (_db.delete(
-            _db.appSettings,
-          )..where((s) => s.key.equals(_settingPendingUpdateVersionCode))).go();
-          final now = DateTime.now().toUtc();
-          final currentSettings = await loadSettings();
-          final updated = currentSettings.copyWith(lastInstalledAt: now);
-          await saveSettings(updated);
-          _emit(
-            state.copyWith(
-              stage: UpdateStage.installed,
-              lastInstalledAt: now,
-              clearError: true,
-            ),
-          );
+                .go();
+
+            final currentInstalled = await _nativeBridge.getInstalledAppInfo();
+            final versionMatches =
+                pendingVersionCode != null &&
+                currentInstalled != null &&
+                currentInstalled.packageId ==
+                    UpdatePublicKey.expectedPackageId &&
+                currentInstalled.versionCode == pendingVersionCode;
+
+            if (versionMatches) {
+              final now = DateTime.now().toUtc();
+              final currentSettings = await loadSettings();
+              final updated = currentSettings.copyWith(
+                highestInstalledVersionCode: max(
+                  currentSettings.highestInstalledVersionCode,
+                  currentInstalled.versionCode,
+                ),
+                lastInstalledAt: now,
+                clearPendingVersionCode: true,
+              );
+              await saveSettings(updated);
+              _emit(
+                state.copyWith(
+                  stage: UpdateStage.installed,
+                  settings: updated,
+                  installedInfo: currentInstalled,
+                  lastInstalledAt: now,
+                  clearError: true,
+                ),
+              );
+            }
+          }
         }
       } else {
         _emit(

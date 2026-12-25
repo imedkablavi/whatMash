@@ -62,6 +62,13 @@ class ManifestVerifier {
   static final RegExp _sha256HexRegex = RegExp(r'^[0-9a-fA-F]{64}$');
   static final RegExp _whitespaceOrCtrlRegex = RegExp(r'[\s\x00-\x1f\x7f]');
 
+  /// Verifies a raw manifest JSON map against Ed25519 signature, package ID,
+  /// channel, downgrade/replay protection, compatibility, size, SHA-256, and
+  /// safe filename/endpoint constraints.
+  ///
+  /// Callers should pass `settings.highestInstalledVersionCode` as
+  /// [highestVerifiedVersionCode] so unfinished updates remain retryable while
+  /// already-installed versions cannot be replayed.
   Future<ManifestVerificationResult> verify({
     required Map<String, dynamic> rawManifest,
     required int installedVersionCode,
