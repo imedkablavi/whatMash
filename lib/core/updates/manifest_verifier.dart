@@ -67,13 +67,17 @@ class ManifestVerifier {
   /// safe filename/endpoint constraints.
   ///
   /// Callers should pass `settings.highestInstalledVersionCode` as
-  /// [highestVerifiedVersionCode] so unfinished updates remain retryable while
-  /// already-installed versions cannot be replayed.
+  /// [highestVerifiedVersionCode] so already-installed versions cannot be
+  /// replayed. When retrying an unfinished pending update, pass
+  /// `settings.pendingVersionCode` as [authorizedPendingVersionCode]; only
+  /// that exact version (when strictly greater than [installedVersionCode])
+  /// is permitted past the replay check.
   Future<ManifestVerificationResult> verify({
     required Map<String, dynamic> rawManifest,
     required int installedVersionCode,
     required int highestVerifiedVersionCode,
     String? expectedChannel,
+    int? authorizedPendingVersionCode,
   }) async {
     final UpdateManifest manifest;
     try {
@@ -140,7 +144,13 @@ class ManifestVerifier {
       );
     }
 
-    if (manifest.versionCode <= highestVerifiedVersionCode) {
+    final isAuthorizedPendingRetry =
+        authorizedPendingVersionCode != null &&
+        manifest.versionCode == authorizedPendingVersionCode &&
+        manifest.versionCode > installedVersionCode;
+
+    if (manifest.versionCode <= highestVerifiedVersionCode &&
+        !isAuthorizedPendingRetry) {
       return ManifestVerificationResult.invalid(
         errorCode: 'replay_rejected',
         errorMessage:

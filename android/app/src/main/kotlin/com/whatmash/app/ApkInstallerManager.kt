@@ -12,8 +12,10 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
 
 /**
  * Handles installed app metadata inspection, APK archive & signing-certificate
@@ -22,8 +24,75 @@ import java.util.Locale
  */
 object ApkInstallerManager {
     const val EXTRA_VERSION_NAME = "versionName"
-    private const val INSTALL_STATUS_REQUEST_CODE = 9101
+    const val EXTRA_ATTEMPT_ID = "attemptId"
+    const val EXTRA_SESSION_ID = "sessionId"
+    private const val ACTION_INSTALL_RESULT_PREFIX = "com.whatmash.app.ACTION_INSTALL_RESULT."
+    private const val STATUS_FAILURE_TIMEOUT_FALLBACK = 8
     private const val SESSION_APK_NAME = "whatmash_update.apk"
+
+    /**
+     * Maps an Android [PackageInstaller] `STATUS_*` code to `(errorCode, nativeStatusName, retryable)`.
+     */
+    fun mapNativeStatus(status: Int): Triple<String, String, Boolean> {
+        val statusTimeout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            PackageInstaller.STATUS_FAILURE_TIMEOUT
+        } else {
+            STATUS_FAILURE_TIMEOUT_FALLBACK
+        }
+        return when (status) {
+            PackageInstaller.STATUS_PENDING_USER_ACTION ->
+                Triple("update_install_pending_user_action", "STATUS_PENDING_USER_ACTION", true)
+            PackageInstaller.STATUS_SUCCESS ->
+                Triple("none", "STATUS_SUCCESS", false)
+            PackageInstaller.STATUS_FAILURE ->
+                Triple("update_install_failed", "STATUS_FAILURE", true)
+            PackageInstaller.STATUS_FAILURE_BLOCKED ->
+                Triple("update_install_blocked", "STATUS_FAILURE_BLOCKED", true)
+            PackageInstaller.STATUS_FAILURE_ABORTED ->
+                Triple("update_install_user_cancelled", "STATUS_FAILURE_ABORTED", true)
+            PackageInstaller.STATUS_FAILURE_INVALID ->
+                Triple("update_apk_invalid", "STATUS_FAILURE_INVALID", true)
+            PackageInstaller.STATUS_FAILURE_CONFLICT ->
+                Triple("update_install_conflict", "STATUS_FAILURE_CONFLICT", false)
+            PackageInstaller.STATUS_FAILURE_STORAGE ->
+                Triple("update_install_storage_failure", "STATUS_FAILURE_STORAGE", true)
+            PackageInstaller.STATUS_FAILURE_INCOMPATIBLE ->
+                Triple("update_install_incompatible", "STATUS_FAILURE_INCOMPATIBLE", false)
+            statusTimeout ->
+                Triple("update_install_timeout", "STATUS_FAILURE_TIMEOUT", true)
+            else ->
+                Triple("update_install_failed", "STATUS_UNKNOWN_$status", true)
+        }
+    }
+
+    private fun isInsideAppSandbox(context: Context, file: File): Boolean {
+        val canonicalPath = try {
+            file.canonicalPath
+        } catch (_: IOException) {
+            return false
+        } catch (_: SecurityException) {
+            return false
+        }
+        val candidateDirs = listOfNotNull(
+            context.filesDir,
+            context.cacheDir,
+            context.codeCacheDir,
+            context.noBackupFilesDir,
+            context.getExternalFilesDir(null),
+            context.externalCacheDir
+        )
+        return candidateDirs.any { dir ->
+            val root = try {
+                dir.canonicalPath
+            } catch (_: IOException) {
+                return@any false
+            } catch (_: SecurityException) {
+                return@any false
+            }
+            val prefix = if (root.endsWith(File.separator)) root else root + File.separator
+            canonicalPath.startsWith(prefix)
+        }
+    }
 
     fun getInstalledAppInfo(context: Context): Map<String, Any?> {
         val pm = context.packageManager
@@ -53,7 +122,23 @@ object ApkInstallerManager {
         }
 
         val apkFile = File(apkPath)
-        if (!apkFile.exists() || !apkFile.isFile || apkFile.length() <= 0L) {
+        if (!isInsideAppSandbox(context, apkFile)) {
+            return invalidVerificationResult(
+                installedCert = installedCert,
+                errorCode = "OUTSIDE_SANDBOX",
+                errorMessage = "APK path is outside the application sandbox."
+            )
+        }
+        val canonicalApkFile = try {
+            apkFile.canonicalFile
+        } catch (_: IOException) {
+            return invalidVerificationResult(
+                installedCert = installedCert,
+                errorCode = "OUTSIDE_SANDBOX",
+                errorMessage = "Unable to resolve canonical APK path."
+            )
+        }
+        if (!canonicalApkFile.exists() || !canonicalApkFile.isFile || canonicalApkFile.length() <= 0L) {
             return invalidVerificationResult(
                 installedCert = installedCert,
                 errorCode = "FILE_MISSING",
@@ -62,7 +147,7 @@ object ApkInstallerManager {
         }
 
         val archiveInfo = try {
-            getPackageArchiveInfoWithSigning(pm, apkFile.absolutePath)
+            getPackageArchiveInfoWithSigning(pm, canonicalApkFile.path)
         } catch (_: Exception) {
             null
         } ?: return invalidVerificationResult(
@@ -160,14 +245,60 @@ object ApkInstallerManager {
     fun installApkWithPackageInstaller(
         context: Context,
         apkPath: String,
-        versionName: String
-    ): Boolean {
-        val verification = verifyApkArchive(context, apkPath)
-        if (verification["valid"] != true) {
-            return false
+        versionName: String,
+        attemptId: String = UUID.randomUUID().toString()
+    ): Map<String, Any?> {
+        val resolvedAttemptId = attemptId.ifBlank { UUID.randomUUID().toString() }
+        var phase = "verify_archive"
+
+        if (apkPath.isBlank()) {
+            return installLaunchResult(
+                launched = false,
+                sessionId = null,
+                attemptId = resolvedAttemptId,
+                errorCode = "FILE_MISSING",
+                nativeStatusMessage = "APK path is empty.",
+                phase = phase
+            )
         }
 
-        val apkFile = File(apkPath)
+        val rawApkFile = File(apkPath)
+        if (!isInsideAppSandbox(context, rawApkFile)) {
+            return installLaunchResult(
+                launched = false,
+                sessionId = null,
+                attemptId = resolvedAttemptId,
+                errorCode = "OUTSIDE_SANDBOX",
+                nativeStatusMessage = "APK path is outside the application sandbox.",
+                phase = phase
+            )
+        }
+
+        val apkFile = try {
+            rawApkFile.canonicalFile
+        } catch (_: IOException) {
+            return installLaunchResult(
+                launched = false,
+                sessionId = null,
+                attemptId = resolvedAttemptId,
+                errorCode = "OUTSIDE_SANDBOX",
+                nativeStatusMessage = "Unable to resolve canonical APK path.",
+                phase = phase
+            )
+        }
+
+        val verification = verifyApkArchive(context, apkFile.path)
+        if (verification["valid"] != true) {
+            return installLaunchResult(
+                launched = false,
+                sessionId = null,
+                attemptId = resolvedAttemptId,
+                errorCode = (verification["errorCode"] as? String) ?: "INVALID_ARCHIVE",
+                nativeStatusMessage = verification["errorMessage"] as? String,
+                phase = phase
+            )
+        }
+
         val packageInstaller = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(
             PackageInstaller.SessionParams.MODE_FULL_INSTALL
@@ -181,19 +312,31 @@ object ApkInstallerManager {
 
         var sessionId = -1
         return try {
+            phase = "create_session"
             sessionId = packageInstaller.createSession(params)
             packageInstaller.openSession(sessionId).use { session ->
+                phase = "write_session"
                 session.openWrite(SESSION_APK_NAME, 0L, apkFile.length()).use { out ->
                     apkFile.inputStream().buffered().use { input ->
                         input.copyTo(out)
                     }
+                    phase = "fsync_session"
                     session.fsync(out)
                 }
 
+                phase = "commit_session"
                 // Explicit, non-exported receiver required by PackageInstaller; FLAG_MUTABLE
                 // is required on API 31+ so the platform can attach status extras.
+                val requestCode =
+                    (sessionId and 0x7FFFFFFF) xor (resolvedAttemptId.hashCode() and 0x7FFFFFFF)
                 val statusIntent = Intent(context, UpdateInstallResultReceiver::class.java).apply {
+                    action = "$ACTION_INSTALL_RESULT_PREFIX$sessionId"
+                    data = Uri.parse(
+                        "whatmash-install://session/$sessionId/${Uri.encode(resolvedAttemptId)}"
+                    )
                     putExtra(EXTRA_VERSION_NAME, versionName)
+                    putExtra(EXTRA_ATTEMPT_ID, resolvedAttemptId)
+                    putExtra(EXTRA_SESSION_ID, sessionId)
                 }
                 val pendingIntentFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
@@ -202,25 +345,64 @@ object ApkInstallerManager {
                 }
                 val pendingIntent = PendingIntent.getBroadcast(
                     context,
-                    INSTALL_STATUS_REQUEST_CODE,
+                    requestCode,
                     statusIntent,
                     pendingIntentFlags
                 )
 
                 session.commit(pendingIntent.intentSender)
             }
-            true
-        } catch (_: Exception) {
+            installLaunchResult(
+                launched = true,
+                sessionId = sessionId,
+                attemptId = resolvedAttemptId,
+                errorCode = null,
+                nativeStatusMessage = null,
+                phase = phase
+            )
+        } catch (e: Exception) {
             if (sessionId != -1) {
                 try {
                     packageInstaller.abandonSession(sessionId)
                 } catch (_: Exception) {
-                    // Best-effort cleanup.
+                    // Best-effort cleanup of this session only; never touch unrelated sessions.
                 }
             }
-            false
+            val errorCode = when (e) {
+                is SecurityException -> "update_install_blocked"
+                is IOException -> "update_install_storage_failure"
+                else -> "update_install_failed"
+            }
+            installLaunchResult(
+                launched = false,
+                sessionId = if (sessionId != -1) sessionId else null,
+                attemptId = resolvedAttemptId,
+                errorCode = errorCode,
+                nativeStatusMessage = e.message ?: "Installation failed during $phase.",
+                phase = phase
+            )
         }
     }
+
+    private fun installLaunchResult(
+        launched: Boolean,
+        sessionId: Int?,
+        attemptId: String,
+        errorCode: String?,
+        nativeStatusMessage: String?,
+        phase: String,
+        nativeStatusCode: Int? = null,
+        nativeStatusName: String? = null
+    ): Map<String, Any?> = mapOf(
+        "launched" to launched,
+        "sessionId" to sessionId,
+        "attemptId" to attemptId,
+        "errorCode" to errorCode,
+        "nativeStatusCode" to nativeStatusCode,
+        "nativeStatusName" to nativeStatusName,
+        "nativeStatusMessage" to nativeStatusMessage,
+        "phase" to phase
+    )
 
     private fun invalidVerificationResult(
         packageId: String? = null,

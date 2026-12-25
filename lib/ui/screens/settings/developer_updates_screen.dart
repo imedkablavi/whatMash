@@ -2,10 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart' hide TextDirection;
 
+import '../../../core/errors/diagnostic_error.dart';
 import '../../../core/l10n/app_localizations.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/updates/update_models.dart';
 import '../../../providers/app_providers.dart';
+import '../../../services/lan_update_service.dart';
+import '../../widgets/diagnostic_error_card.dart';
 
 class DeveloperUpdatesScreen extends ConsumerStatefulWidget {
   const DeveloperUpdatesScreen({super.key});
@@ -171,6 +174,110 @@ class _DeveloperUpdatesScreenState
       UpdateStage.error => WhatMashColors.expenseFor(theme.brightness),
       UpdateStage.idle => theme.colorScheme.onSurfaceVariant,
     };
+  }
+
+  AppDiagnosticError _resolveDiagnosticError(LanUpdateState updateState) {
+    final existing = updateState.diagnosticError;
+    if (existing != null) return existing;
+
+    final rawCode = updateState.errorCode?.trim();
+    final numeric = rawCode != null ? int.tryParse(rawCode) : null;
+    if (numeric != null) {
+      return PackageInstallerStatusMapper.fromNativeStatus(
+        numeric,
+        nativeMessage: updateState.errorMessage,
+        phase: 'install',
+        sessionId: updateState.activeInstallSessionId,
+        attemptId: updateState.activeInstallAttemptId,
+      );
+    }
+
+    final semanticCode = switch (rawCode) {
+      'wifi_required' => WhatMashErrorCodes.updateWifiRequired,
+      'server_not_found' => WhatMashErrorCodes.updateServerNotFound,
+      'tls_pin_failed' => WhatMashErrorCodes.updateTlsPinFailed,
+      'invalid_manifest' => WhatMashErrorCodes.updateManifestInvalid,
+      'invalid_signature' => WhatMashErrorCodes.updateManifestSignatureInvalid,
+      'downgrade_rejected' => WhatMashErrorCodes.updateDowngradeRejected,
+      'replay_rejected' => WhatMashErrorCodes.updateReplayRejected,
+      'sha256_mismatch' => WhatMashErrorCodes.updateDownloadHashMismatch,
+      'signing_cert_mismatch' =>
+        WhatMashErrorCodes.updateSigningCertificateMismatch,
+      'install_version_mismatch' =>
+        WhatMashErrorCodes.updatePostInstallVersionMismatch,
+      'db_integrity_failed' || 'db_integrity_error' =>
+        WhatMashErrorCodes.updatePostInstallDatabaseIntegrityFailed,
+      'install_cancelled' => WhatMashErrorCodes.updateInstallUserCancelled,
+      'insufficient_storage' => WhatMashErrorCodes.updateInstallStorageFailure,
+      _ => WhatMashErrorCodes.updateInstallFailed,
+    };
+
+    final isCritical =
+        semanticCode == WhatMashErrorCodes.updateTlsPinFailed ||
+        semanticCode == WhatMashErrorCodes.updateManifestSignatureInvalid ||
+        semanticCode == WhatMashErrorCodes.updateDowngradeRejected ||
+        semanticCode == WhatMashErrorCodes.updateReplayRejected ||
+        semanticCode == WhatMashErrorCodes.updateSigningCertificateMismatch ||
+        semanticCode ==
+            WhatMashErrorCodes.updatePostInstallDatabaseIntegrityFailed;
+
+    return AppDiagnosticError.create(
+      stateCode: updateState.stage.name,
+      errorCode: semanticCode,
+      domain: ErrorDomain.update,
+      phase: 'update',
+      retryable: !isCritical,
+      severity: isCritical
+          ? ErrorSeverity.critical
+          : (updateState.stage == UpdateStage.cancelled
+                ? ErrorSeverity.warning
+                : ErrorSeverity.recoverable),
+      technicalCause:
+          updateState.errorMessage ?? 'Update operation did not complete.',
+      contextDetails: {
+        if (rawCode != null && rawCode.isNotEmpty && rawCode != semanticCode)
+          'reasonCode': rawCode,
+      },
+    );
+  }
+
+  VoidCallback? _buildRetryCallback({
+    required LanUpdateService service,
+    required LanUpdateState updateState,
+    required AppDiagnosticError diagnostic,
+    required bool isEnabled,
+  }) {
+    if (!isEnabled || !diagnostic.retryable || updateState.isBusy) return null;
+
+    final manifest = updateState.availableManifest;
+    final hasApk =
+        updateState.downloadedApkPath != null &&
+        updateState.downloadedApkPath!.isNotEmpty;
+    final errCode = diagnostic.errorCode;
+
+    final isInstallPhaseError =
+        errCode == WhatMashErrorCodes.updateInstallTimeout ||
+        errCode == WhatMashErrorCodes.updateInstallUserCancelled ||
+        errCode == WhatMashErrorCodes.updateInstallFailed ||
+        errCode == WhatMashErrorCodes.updateInstallBlocked ||
+        errCode == WhatMashErrorCodes.updateInstallStorageFailure ||
+        errCode == WhatMashErrorCodes.updateInstallPermissionDenied ||
+        errCode == WhatMashErrorCodes.updatePostInstallVersionMismatch;
+
+    if (hasApk && manifest != null && isInstallPhaseError) {
+      return () => service.prepareAndInstallUpdate();
+    }
+
+    if (manifest != null &&
+        errCode != WhatMashErrorCodes.updateServerNotFound &&
+        errCode != WhatMashErrorCodes.updateManifestSignatureInvalid &&
+        errCode != WhatMashErrorCodes.updateDowngradeRejected &&
+        errCode != WhatMashErrorCodes.updateReplayRejected &&
+        errCode != WhatMashErrorCodes.updateTlsPinFailed) {
+      return () => service.downloadAndVerifyUpdate(manifest);
+    }
+
+    return () => service.checkForUpdate(isManual: true);
   }
 
   @override
@@ -557,16 +664,48 @@ class _DeveloperUpdatesScreenState
                       ),
                     ],
                   ],
-                  if (updateState.stage == UpdateStage.error &&
-                      (updateState.errorCode == 'server_not_found' ||
-                          updateState.errorMessage != null)) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      updateState.errorCode == 'server_not_found'
-                          ? l10n.tr('serverNotFound')
-                          : updateState.errorMessage!,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.error,
+                  if (updateState.stage == UpdateStage.installing &&
+                      updateState.pendingUserAction) ...[
+                    const SizedBox(height: 10),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsetsDirectional.fromSTEB(
+                        12,
+                        8,
+                        12,
+                        8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: WhatMashColors.debtFor(
+                          theme.brightness,
+                        ).withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: WhatMashColors.debtFor(
+                            theme.brightness,
+                          ).withValues(alpha: 0.4),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.touch_app_rounded,
+                            size: 18,
+                            color: WhatMashColors.debtFor(theme.brightness),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              l10n.isTurkish
+                                  ? 'Devam etmek için Android onay penceresinde kurulumu onaylayın.'
+                                  : 'يرجى تأكيد التثبيت في نافذة نظام Android للمتابعة.',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                fontWeight: FontWeight.w600,
+                                color: theme.colorScheme.onSurface,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   ],
@@ -617,28 +756,6 @@ class _DeveloperUpdatesScreenState
                       ),
                     ),
                   ],
-                  if (updateState.stage == UpdateStage.error && isEnabled) ...[
-                    const SizedBox(height: 10),
-                    SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton.icon(
-                        onPressed: () {
-                          final manifest = updateState.availableManifest;
-                          if (manifest != null &&
-                              updateState.errorCode != 'server_not_found' &&
-                              updateState.errorCode != 'invalid_signature' &&
-                              updateState.errorCode != 'downgrade_rejected' &&
-                              updateState.errorCode != 'replay_rejected') {
-                            service.downloadAndVerifyUpdate(manifest);
-                          } else {
-                            service.checkForUpdate(isManual: true);
-                          }
-                        },
-                        icon: const Icon(Icons.replay_rounded),
-                        label: Text(l10n.tr('retryUpdate')),
-                      ),
-                    ),
-                  ],
                   if (updateState.stage == UpdateStage.downloading) ...[
                     const SizedBox(height: 10),
                     SizedBox(
@@ -654,6 +771,36 @@ class _DeveloperUpdatesScreenState
               ),
             ),
           ),
+          if (updateState.stage == UpdateStage.error ||
+              updateState.diagnosticError != null) ...[
+            const SizedBox(height: 14),
+            Builder(
+              builder: (context) {
+                final diagnostic = _resolveDiagnosticError(updateState);
+                final retryCallback = _buildRetryCallback(
+                  service: service,
+                  updateState: updateState,
+                  diagnostic: diagnostic,
+                  isEnabled: isEnabled,
+                );
+                return DiagnosticErrorCard(
+                  error: diagnostic,
+                  onRetry: retryCallback,
+                  retryLabel: l10n.tr('retryUpdate'),
+                  versionDetails: {
+                    if (updateState.installedInfo != null)
+                      (l10n.isTurkish ? 'Yüklü Sürüm' : 'الإصدار المثبّت'):
+                          installedVersion,
+                    if (updateState.availableManifest != null)
+                      (l10n.isTurkish ? 'Mevcut Sürüm' : 'الإصدار المتاح'):
+                          availableVersion,
+                    (l10n.isTurkish ? 'Kanal' : 'القناة'):
+                        settings.channel.wireValue,
+                  },
+                );
+              },
+            ),
+          ],
           const SizedBox(height: 14),
 
           // Versions & History Card

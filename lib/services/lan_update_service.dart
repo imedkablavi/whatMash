@@ -10,6 +10,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../core/errors/diagnostic_error.dart';
 import '../core/updates/manifest_verifier.dart';
 import '../core/updates/update_models.dart';
 import '../core/updates/update_public_key.dart';
@@ -49,6 +50,7 @@ class LanUpdateService {
     this._preUpdateBackupDirOverride,
     this._allowLoopbackForTesting = false,
     this._isArabicProvider,
+    this._installTimeout = const Duration(minutes: 3),
   }) : _manifestVerifier = manifestVerifier ?? ManifestVerifier();
 
   final AppDatabase _db;
@@ -62,6 +64,7 @@ class LanUpdateService {
   final Directory? _preUpdateBackupDirOverride;
   final bool _allowLoopbackForTesting;
   final bool Function()? _isArabicProvider;
+  final Duration _installTimeout;
 
   static const String _prefChannel = 'lan_update_channel';
   static const String _prefAutoCheckOnOpen = 'lan_update_auto_check_on_open';
@@ -102,6 +105,7 @@ class LanUpdateService {
   String? _activeDownloadWifiFingerprint;
   String? _lastWifiFingerprint;
   HttpClient? _activeHttpClient;
+  Timer? _installTimeoutTimer;
   bool _disposed = false;
 
   void _emit(LanUpdateState next) {
@@ -109,8 +113,285 @@ class LanUpdateService {
     stateNotifier.value = next;
   }
 
+  void _cancelInstallTimeoutTimer() {
+    _installTimeoutTimer?.cancel();
+    _installTimeoutTimer = null;
+  }
+
+  void _startInstallTimeoutTimer({
+    int? sessionId,
+    String? attemptId,
+    int? targetVersionCode,
+    String? targetVersionName,
+  }) {
+    _cancelInstallTimeoutTimer();
+    _installTimeoutTimer = Timer(_installTimeout, () {
+      if (_disposed) return;
+      if (state.stage != UpdateStage.installing) return;
+      if (attemptId != null &&
+          state.activeInstallAttemptId != null &&
+          state.activeInstallAttemptId != attemptId) {
+        return;
+      }
+      if (sessionId != null &&
+          state.activeInstallSessionId != null &&
+          state.activeInstallSessionId != sessionId) {
+        return;
+      }
+
+      final diagnostic = PackageInstallerStatusMapper.fromNativeStatus(
+        PackageInstallerStatusMapper.statusFailureTimeout,
+        nativeMessage:
+            'Android PackageInstaller did not report a terminal result '
+            'within ${_installTimeout.inSeconds}s.',
+        phase: 'install',
+        sessionId: sessionId ?? state.activeInstallSessionId,
+        attemptId: attemptId ?? state.activeInstallAttemptId,
+        extraContext: {
+          if (targetVersionCode != null)
+            'targetVersionCode': targetVersionCode.toString(),
+          if (targetVersionName != null && targetVersionName.trim().isNotEmpty)
+            'targetVersionName': targetVersionName.trim(),
+        },
+      );
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.error,
+          errorCode: diagnostic.errorCode,
+          errorMessage: diagnostic.technicalCause,
+          diagnosticError: diagnostic,
+          clearActiveInstallSession: true,
+        ),
+      );
+      _notificationService.showUpdateFailedNotification(
+        isArabic: _isArabic(),
+        reason: diagnostic.technicalCause,
+      );
+    });
+  }
+
+  String _generateInstallAttemptId() {
+    final ts = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final rand = Random.secure().nextInt(0x7FFFFFFF).toRadixString(16);
+    return 'wm-upd-$ts-$rand';
+  }
+
+  AppDiagnosticError _buildUpdateDiagnostic({
+    required String code,
+    required String message,
+    required String phase,
+    String stateCode = 'error',
+    Map<String, String> extraContext = const {},
+  }) {
+    final normalized = code.trim();
+    final ({String errorCode, ErrorSeverity severity, bool retryable})
+    mapped = switch (normalized) {
+      'wifi_required' => (
+        errorCode: WhatMashErrorCodes.updateWifiRequired,
+        severity: ErrorSeverity.warning,
+        retryable: true,
+      ),
+      'server_not_found' || 'network_error' => (
+        errorCode: WhatMashErrorCodes.updateServerNotFound,
+        severity: ErrorSeverity.recoverable,
+        retryable: true,
+      ),
+      'tls_pin_failed' => (
+        errorCode: WhatMashErrorCodes.updateTlsPinFailed,
+        severity: ErrorSeverity.critical,
+        retryable: false,
+      ),
+      'invalid_manifest' ||
+      'manifest_too_large' ||
+      'invalid_file_size' ||
+      'invalid_sha256' ||
+      'invalid_apk_filename' ||
+      'invalid_apk_endpoint' ||
+      'invalid_version_code' => (
+        errorCode: WhatMashErrorCodes.updateManifestInvalid,
+        severity: ErrorSeverity.recoverable,
+        retryable: true,
+      ),
+      'invalid_signature' || 'unsupported_algorithm' => (
+        errorCode: WhatMashErrorCodes.updateManifestSignatureInvalid,
+        severity: ErrorSeverity.critical,
+        retryable: false,
+      ),
+      'same_version' => (
+        errorCode: WhatMashErrorCodes.updateVersionSame,
+        severity: ErrorSeverity.info,
+        retryable: false,
+      ),
+      'downgrade_rejected' => (
+        errorCode: WhatMashErrorCodes.updateDowngradeRejected,
+        severity: ErrorSeverity.critical,
+        retryable: false,
+      ),
+      'replay_rejected' => (
+        errorCode: WhatMashErrorCodes.updateReplayRejected,
+        severity: ErrorSeverity.critical,
+        retryable: false,
+      ),
+      'sha256_mismatch' || 'size_mismatch' || 'size_overflow' => (
+        errorCode: WhatMashErrorCodes.updateDownloadHashMismatch,
+        severity: ErrorSeverity.recoverable,
+        retryable: true,
+      ),
+      'insufficient_storage' => (
+        errorCode: WhatMashErrorCodes.updateInstallStorageFailure,
+        severity: ErrorSeverity.recoverable,
+        retryable: true,
+      ),
+      'signing_cert_mismatch' ||
+      'SIGNATURE_MISMATCH' ||
+      'SIGNATURE_MISSING' => (
+        errorCode: WhatMashErrorCodes.updateSigningCertificateMismatch,
+        severity: ErrorSeverity.critical,
+        retryable: false,
+      ),
+      'wrong_package_id' ||
+      'PACKAGE_MISMATCH' ||
+      'OUTSIDE_SANDBOX' ||
+      'INVALID_ARCHIVE' ||
+      'FILE_MISSING' ||
+      'version_mismatch' ||
+      'apk_missing' ||
+      'no_verified_apk' ||
+      'corrupted_apk' ||
+      'apk_verification_failed' => (
+        errorCode: WhatMashErrorCodes.updateApkInvalid,
+        severity: ErrorSeverity.critical,
+        retryable:
+            normalized == 'PACKAGE_MISMATCH' || normalized == 'OUTSIDE_SANDBOX'
+            ? false
+            : true,
+      ),
+      'install_version_mismatch' => (
+        errorCode: WhatMashErrorCodes.updatePostInstallVersionMismatch,
+        severity: ErrorSeverity.critical,
+        retryable: true,
+      ),
+      'db_integrity_failed' || 'db_integrity_error' => (
+        errorCode: WhatMashErrorCodes.updatePostInstallDatabaseIntegrityFailed,
+        severity: ErrorSeverity.critical,
+        retryable: false,
+      ),
+      'pre_update_backup_failed' => (
+        errorCode: WhatMashErrorCodes.backupEncryptionFailed,
+        severity: ErrorSeverity.critical,
+        retryable: true,
+      ),
+      'wifi_changed' || 'cancelled' || 'install_cancelled' => (
+        errorCode: WhatMashErrorCodes.updateInstallUserCancelled,
+        severity: ErrorSeverity.warning,
+        retryable: true,
+      ),
+      'missing_plugin' || 'install_launch_failed' => (
+        errorCode: WhatMashErrorCodes.updateInstallFailed,
+        severity: ErrorSeverity.recoverable,
+        retryable: true,
+      ),
+      _ => (
+        errorCode: normalized.startsWith('http_')
+            ? WhatMashErrorCodes.updateServerNotFound
+            : WhatMashErrorCodes.updateInstallFailed,
+        severity: ErrorSeverity.recoverable,
+        retryable: true,
+      ),
+    };
+
+    final context = <String, String>{...extraContext};
+    if (normalized.isNotEmpty && normalized != mapped.errorCode) {
+      context['reasonCode'] = normalized;
+    }
+
+    return AppDiagnosticError.create(
+      stateCode: stateCode,
+      errorCode: mapped.errorCode,
+      domain: ErrorDomain.update,
+      phase: phase,
+      retryable: mapped.retryable,
+      severity: mapped.severity,
+      technicalCause: message,
+      contextDetails: context,
+    );
+  }
+
+  static int? _parseNullableInt(dynamic raw) {
+    if (raw == null) return null;
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+
+  static int? _parseNativeStatusName(String? raw) {
+    if (raw == null) return null;
+    return switch (raw.trim().toUpperCase()) {
+      'STATUS_PENDING_USER_ACTION' =>
+        PackageInstallerStatusMapper.statusPendingUserAction,
+      'STATUS_SUCCESS' => PackageInstallerStatusMapper.statusSuccess,
+      'STATUS_FAILURE' => PackageInstallerStatusMapper.statusFailure,
+      'STATUS_FAILURE_BLOCKED' =>
+        PackageInstallerStatusMapper.statusFailureBlocked,
+      'STATUS_FAILURE_ABORTED' =>
+        PackageInstallerStatusMapper.statusFailureAborted,
+      'STATUS_FAILURE_INVALID' =>
+        PackageInstallerStatusMapper.statusFailureInvalid,
+      'STATUS_FAILURE_CONFLICT' =>
+        PackageInstallerStatusMapper.statusFailureConflict,
+      'STATUS_FAILURE_STORAGE' =>
+        PackageInstallerStatusMapper.statusFailureStorage,
+      'STATUS_FAILURE_INCOMPATIBLE' =>
+        PackageInstallerStatusMapper.statusFailureIncompatible,
+      'STATUS_FAILURE_TIMEOUT' =>
+        PackageInstallerStatusMapper.statusFailureTimeout,
+      _ => null,
+    };
+  }
+
+  bool _isStaleInstallEvent({
+    required String eventType,
+    int? sessionId,
+    String? attemptId,
+  }) {
+    final hasActiveAttempt = state.activeInstallAttemptId != null;
+    final hasActiveSession = state.activeInstallSessionId != null;
+
+    // Fail closed when no install attempt is active: ignore late/replayed
+    // failure/cancel/pending events so they can never resurrect a dead spinner.
+    // Allow install_success recovery only when a pending version is persisted.
+    if (!hasActiveAttempt && !hasActiveSession) {
+      if (state.stage != UpdateStage.installing) {
+        if (eventType == 'install_success' &&
+            state.settings.pendingVersionCode != null) {
+          return false;
+        }
+        return true;
+      }
+      return false;
+    }
+
+    // While an attempt/session is active, require exact match when present and
+    // reject blank/missing IDs when we are already correlating on them.
+    if (hasActiveAttempt) {
+      if (attemptId == null ||
+          attemptId.isEmpty ||
+          attemptId != state.activeInstallAttemptId) {
+        return true;
+      }
+    }
+    if (hasActiveSession) {
+      if (sessionId == null || sessionId != state.activeInstallSessionId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void dispose() {
     _disposed = true;
+    _cancelInstallTimeoutTimer();
     _activeHttpClient?.close(force: true);
     _activeHttpClient = null;
     stateNotifier.dispose();
@@ -413,6 +694,11 @@ class LanUpdateService {
           errorCode: 'wifi_required',
           errorMessage:
               'Wi-Fi connection is required for LAN update discovery.',
+          diagnosticError: _buildUpdateDiagnostic(
+            code: 'wifi_required',
+            message: 'Wi-Fi connection is required for LAN update discovery.',
+            phase: 'discover',
+          ),
           discoveryStatus: 'wifi_required',
         ),
       );
@@ -549,6 +835,11 @@ class LanUpdateService {
             isOnWifi: false,
             errorCode: 'wifi_required',
             errorMessage: 'Wi-Fi connection is required to check for updates.',
+            diagnosticError: _buildUpdateDiagnostic(
+              code: 'wifi_required',
+              message: 'Wi-Fi connection is required to check for updates.',
+              phase: 'check',
+            ),
           ),
         );
         return null;
@@ -561,6 +852,11 @@ class LanUpdateService {
             stage: UpdateStage.error,
             errorCode: 'installed_info_unavailable',
             errorMessage: 'Could not read installed app version info.',
+            diagnosticError: _buildUpdateDiagnostic(
+              code: 'installed_info_unavailable',
+              message: 'Could not read installed app version info.',
+              phase: 'check',
+            ),
           ),
         );
         return null;
@@ -591,6 +887,11 @@ class LanUpdateService {
             errorCode: 'server_not_found',
             errorMessage:
                 'Update server not found on the current Wi-Fi network.',
+            diagnosticError: _buildUpdateDiagnostic(
+              code: 'server_not_found',
+              message: 'Update server not found on the current Wi-Fi network.',
+              phase: 'discover',
+            ),
             discoveryStatus: 'not_found',
           ),
         );
@@ -606,6 +907,11 @@ class LanUpdateService {
             stage: UpdateStage.error,
             errorCode: 'disallowed_host',
             errorMessage: 'Update server host is not an allowed LAN address.',
+            diagnosticError: _buildUpdateDiagnostic(
+              code: 'disallowed_host',
+              message: 'Update server host is not an allowed LAN address.',
+              phase: 'check',
+            ),
           ),
         );
         return null;
@@ -629,6 +935,11 @@ class LanUpdateService {
             stage: UpdateStage.error,
             errorCode: 'disallowed_host',
             errorMessage: 'Manifest URL resolved to a non-LAN host.',
+            diagnosticError: _buildUpdateDiagnostic(
+              code: 'disallowed_host',
+              message: 'Manifest URL resolved to a non-LAN host.',
+              phase: 'check',
+            ),
           ),
         );
         return null;
@@ -659,6 +970,7 @@ class LanUpdateService {
         installedVersionCode: installed.versionCode,
         highestVerifiedVersionCode: settings.highestInstalledVersionCode,
         expectedChannel: channelName,
+        authorizedPendingVersionCode: settings.pendingVersionCode,
       );
 
       final now = DateTime.now().toUtc();
@@ -676,11 +988,25 @@ class LanUpdateService {
           );
           return null;
         }
+        final vCode = verification.errorCode ?? 'invalid_manifest';
+        final vMessage =
+            verification.errorMessage ?? 'Manifest verification failed.';
         _emit(
           state.copyWith(
             stage: UpdateStage.error,
-            errorCode: verification.errorCode,
-            errorMessage: verification.errorMessage,
+            errorCode: vCode,
+            errorMessage: vMessage,
+            diagnosticError: _buildUpdateDiagnostic(
+              code: vCode,
+              message: vMessage,
+              phase: 'manifest_verify',
+              extraContext: {
+                'installedVersionCode': installed.versionCode.toString(),
+                'highestInstalledVersionCode': settings
+                    .highestInstalledVersionCode
+                    .toString(),
+              },
+            ),
           ),
         );
         return null;
@@ -712,6 +1038,11 @@ class LanUpdateService {
           stage: UpdateStage.error,
           errorCode: e.code,
           errorMessage: e.message,
+          diagnosticError: _buildUpdateDiagnostic(
+            code: e.code,
+            message: e.message,
+            phase: 'check',
+          ),
         ),
       );
       return null;
@@ -721,6 +1052,11 @@ class LanUpdateService {
           stage: UpdateStage.error,
           errorCode: 'check_failed',
           errorMessage: e.toString(),
+          diagnosticError: _buildUpdateDiagnostic(
+            code: 'check_failed',
+            message: e.toString(),
+            phase: 'check',
+          ),
         ),
       );
       return null;
@@ -1053,6 +1389,12 @@ class LanUpdateService {
           stage: e.isCancelled ? UpdateStage.cancelled : UpdateStage.error,
           errorCode: e.code,
           errorMessage: e.message,
+          diagnosticError: _buildUpdateDiagnostic(
+            code: e.code,
+            message: e.message,
+            phase: 'download',
+            stateCode: e.isCancelled ? 'downloadCancelled' : 'downloadFailed',
+          ),
           clearDownloadedApkPath: true,
         ),
       );
@@ -1067,11 +1409,18 @@ class LanUpdateService {
       await _safeCloseSink(sink);
       await _safeDeleteFile(partFile);
       if (_downloadCancelled) {
+        final cancelCode = _downloadCancelReason ?? 'cancelled';
         _emit(
           state.copyWith(
             stage: UpdateStage.cancelled,
-            errorCode: _downloadCancelReason ?? 'cancelled',
+            errorCode: cancelCode,
             errorMessage: 'Download cancelled.',
+            diagnosticError: _buildUpdateDiagnostic(
+              code: cancelCode,
+              message: 'Download cancelled.',
+              phase: 'download',
+              stateCode: 'downloadCancelled',
+            ),
             clearDownloadedApkPath: true,
           ),
         );
@@ -1081,6 +1430,12 @@ class LanUpdateService {
             stage: UpdateStage.error,
             errorCode: 'download_failed',
             errorMessage: e.toString(),
+            diagnosticError: _buildUpdateDiagnostic(
+              code: 'download_failed',
+              message: e.toString(),
+              phase: 'download',
+              stateCode: 'downloadFailed',
+            ),
             clearDownloadedApkPath: true,
           ),
         );
@@ -1114,6 +1469,12 @@ class LanUpdateService {
           stage: UpdateStage.error,
           errorCode: 'no_verified_apk',
           errorMessage: 'No verified update APK is ready to install.',
+          diagnosticError: _buildUpdateDiagnostic(
+            code: 'no_verified_apk',
+            message: 'No verified update APK is ready to install.',
+            phase: 'install_prepare',
+          ),
+          clearActiveInstallSession: true,
         ),
       );
       return false;
@@ -1126,7 +1487,13 @@ class LanUpdateService {
           stage: UpdateStage.error,
           errorCode: 'apk_missing',
           errorMessage: 'Verified update APK file is no longer present.',
+          diagnosticError: _buildUpdateDiagnostic(
+            code: 'apk_missing',
+            message: 'Verified update APK file is no longer present.',
+            phase: 'install_prepare',
+          ),
           clearDownloadedApkPath: true,
+          clearActiveInstallSession: true,
         ),
       );
       return false;
@@ -1140,6 +1507,12 @@ class LanUpdateService {
           stage: UpdateStage.error,
           errorCode: 'pre_update_backup_failed',
           errorMessage: 'Pre-update backup failed: $e',
+          diagnosticError: _buildUpdateDiagnostic(
+            code: 'pre_update_backup_failed',
+            message: 'Pre-update backup failed: $e',
+            phase: 'pre_update_backup',
+          ),
+          clearActiveInstallSession: true,
         ),
       );
       return false;
@@ -1162,34 +1535,125 @@ class LanUpdateService {
           stage: UpdateStage.readyToInstall,
           needsInstallPermission: true,
           clearError: true,
+          clearActiveInstallSession: true,
         ),
       );
       return false;
     }
 
+    _cancelInstallTimeoutTimer();
+    final attemptId = _generateInstallAttemptId();
     _emit(
-      state.copyWith(
-        stage: UpdateStage.installing,
-        needsInstallPermission: false,
-        clearError: true,
-      ),
+      state
+          .copyWith(
+            stage: UpdateStage.installing,
+            needsInstallPermission: false,
+            clearError: true,
+            clearActiveInstallSession: true,
+          )
+          .copyWith(
+            activeInstallAttemptId: attemptId,
+            pendingUserAction: false,
+          ),
     );
 
-    final launched = await _nativeBridge.installApk(
+    final launchResult = await _nativeBridge.installApkWithResult(
       apkPath: apkPath,
       versionName: manifest.versionName,
+      attemptId: attemptId,
     );
-    if (!launched) {
+    if (!launchResult.launched) {
+      _cancelInstallTimeoutTimer();
+      final resolvedAttemptId = launchResult.attemptId ?? attemptId;
+      final resolvedPhase =
+          (launchResult.phase != null && launchResult.phase!.trim().isNotEmpty)
+          ? launchResult.phase!.trim()
+          : 'install_launch';
+      final diagnostic = launchResult.nativeStatusCode != null
+          ? PackageInstallerStatusMapper.fromNativeStatus(
+              launchResult.nativeStatusCode,
+              nativeMessage: launchResult.nativeStatusMessage,
+              phase: resolvedPhase,
+              sessionId: launchResult.sessionId,
+              attemptId: resolvedAttemptId,
+              extraContext: {
+                'targetVersionCode': manifest.versionCode.toString(),
+                'targetVersionName': manifest.versionName,
+              },
+            )
+          : AppDiagnosticError.create(
+              stateCode: 'installLaunchFailed',
+              errorCode: _semanticLaunchErrorCode(launchResult.errorCode),
+              nativeStatusCode: launchResult.nativeStatusCode,
+              nativeStatusName: launchResult.nativeStatusName,
+              nativeStatusMessage: launchResult.nativeStatusMessage,
+              domain: ErrorDomain.update,
+              phase: resolvedPhase,
+              retryable: true,
+              severity: ErrorSeverity.recoverable,
+              technicalCause:
+                  launchResult.nativeStatusMessage ??
+                  'Could not launch Android package installer.',
+              contextDetails: {
+                'attemptId': resolvedAttemptId,
+                if (launchResult.sessionId != null)
+                  'sessionId': launchResult.sessionId.toString(),
+                'targetVersionCode': manifest.versionCode.toString(),
+                'targetVersionName': manifest.versionName,
+              },
+            );
+
       _emit(
         state.copyWith(
           stage: UpdateStage.error,
-          errorCode: 'install_launch_failed',
-          errorMessage: 'Could not launch Android package installer.',
+          errorCode: diagnostic.errorCode,
+          errorMessage: diagnostic.technicalCause,
+          diagnosticError: diagnostic,
+          clearActiveInstallSession: true,
         ),
       );
       return false;
     }
+
+    final resolvedAttemptId = launchResult.attemptId ?? attemptId;
+    final resolvedSessionId = launchResult.sessionId;
+    _emit(
+      state.copyWith(
+        stage: UpdateStage.installing,
+        activeInstallSessionId: resolvedSessionId,
+        activeInstallAttemptId: resolvedAttemptId,
+        pendingUserAction: false,
+      ),
+    );
+    _startInstallTimeoutTimer(
+      sessionId: resolvedSessionId,
+      attemptId: resolvedAttemptId,
+      targetVersionCode: manifest.versionCode,
+      targetVersionName: manifest.versionName,
+    );
     return true;
+  }
+
+  String _semanticLaunchErrorCode(String? rawCode) {
+    final trimmed = rawCode?.trim();
+    if (trimmed == null || trimmed.isEmpty) {
+      return WhatMashErrorCodes.updateInstallFailed;
+    }
+    final numeric = int.tryParse(trimmed);
+    if (numeric != null) {
+      return PackageInstallerStatusMapper.fromNativeStatus(numeric).errorCode;
+    }
+    final mappedStatus = _parseNativeStatusName(trimmed);
+    if (mappedStatus != null) {
+      return PackageInstallerStatusMapper.fromNativeStatus(
+        mappedStatus,
+      ).errorCode;
+    }
+    return switch (trimmed) {
+      'install_permission_denied' ||
+      'permission_denied' => WhatMashErrorCodes.updateInstallPermissionDenied,
+      _ => WhatMashErrorCodes.updateInstallFailed,
+    };
   }
 
   Future<File> _createVerifiedPreUpdateBackup(int targetVersionCode) async {
@@ -1260,6 +1724,23 @@ class LanUpdateService {
 
   Future<void> handleUpdateEvent(Map<dynamic, dynamic> event) async {
     final type = event['type']?.toString();
+    final sessionId = _parseNullableInt(event['sessionId']);
+    final rawAttemptId = event['attemptId']?.toString().trim();
+    final attemptId = (rawAttemptId != null && rawAttemptId.isNotEmpty)
+        ? rawAttemptId
+        : null;
+    final nativeStatusCode =
+        _parseNullableInt(event['nativeStatusCode']) ??
+        _parseNullableInt(event['status']) ??
+        _parseNativeStatusName(event['nativeStatusName']?.toString()) ??
+        _parseNativeStatusName(event['status']?.toString());
+    final nativeStatusMessage =
+        (event['nativeStatusMessage'] ?? event['message'])?.toString();
+    final rawPhase = event['phase']?.toString().trim();
+    final phase = (rawPhase != null && rawPhase.isNotEmpty)
+        ? rawPhase
+        : 'install';
+
     switch (type) {
       case 'wifi_changed':
         final connected = event['connected'] == true;
@@ -1276,7 +1757,34 @@ class LanUpdateService {
         _emit(state.copyWith(isOnWifi: connected));
         break;
 
+      case 'install_pending_user_action':
+        if (_isStaleInstallEvent(
+          eventType: type!,
+          sessionId: sessionId,
+          attemptId: attemptId,
+        )) {
+          break;
+        }
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.installing,
+            pendingUserAction: true,
+            activeInstallSessionId: sessionId ?? state.activeInstallSessionId,
+            activeInstallAttemptId: attemptId ?? state.activeInstallAttemptId,
+            clearError: true,
+          ),
+        );
+        break;
+
       case 'install_success':
+        if (_isStaleInstallEvent(
+          eventType: type!,
+          sessionId: sessionId,
+          attemptId: attemptId,
+        )) {
+          break;
+        }
+        _cancelInstallTimeoutTimer();
         final currentInstalled = await _nativeBridge.getInstalledAppInfo();
         final currentSettings = state.settings;
         int? expectedVersionCode =
@@ -1294,13 +1802,21 @@ class LanUpdateService {
         if (currentInstalled == null ||
             currentInstalled.packageId.isEmpty ||
             currentInstalled.packageId != UpdatePublicKey.expectedPackageId) {
+          final msg =
+              'Installed package ID "${currentInstalled?.packageId ?? ''}" '
+              'does not match "${UpdatePublicKey.expectedPackageId}".';
           _emit(
             state.copyWith(
               stage: UpdateStage.error,
               errorCode: 'wrong_package_id',
-              errorMessage:
-                  'Installed package ID "${currentInstalled?.packageId ?? ''}" '
-                  'does not match "${UpdatePublicKey.expectedPackageId}".',
+              errorMessage: msg,
+              diagnosticError: _buildUpdateDiagnostic(
+                code: 'wrong_package_id',
+                message: msg,
+                phase: 'post_install_verify',
+                stateCode: 'postInstallPackageMismatch',
+              ),
+              clearActiveInstallSession: true,
             ),
           );
           break;
@@ -1308,14 +1824,27 @@ class LanUpdateService {
 
         if (expectedVersionCode != null &&
             currentInstalled.versionCode != expectedVersionCode) {
+          final msg =
+              'Installer reported success, but installed versionCode '
+              '(${currentInstalled.versionCode}) does not match expected '
+              '($expectedVersionCode).';
           _emit(
             state.copyWith(
               stage: UpdateStage.error,
               errorCode: 'install_version_mismatch',
-              errorMessage:
-                  'Installer reported success, but installed versionCode '
-                  '(${currentInstalled.versionCode}) does not match expected '
-                  '($expectedVersionCode).',
+              errorMessage: msg,
+              diagnosticError: _buildUpdateDiagnostic(
+                code: 'install_version_mismatch',
+                message: msg,
+                phase: 'post_install_verify',
+                stateCode: 'postInstallVersionMismatch',
+                extraContext: {
+                  'installedVersionCode': currentInstalled.versionCode
+                      .toString(),
+                  'expectedVersionCode': expectedVersionCode.toString(),
+                },
+              ),
+              clearActiveInstallSession: true,
             ),
           );
           break;
@@ -1330,12 +1859,20 @@ class LanUpdateService {
         if (installedCert != null &&
             previousCert != null &&
             !_constantTimeEquals(installedCert, previousCert)) {
+          const msg =
+              'Installed APK signing certificate does not match the previous build.';
           _emit(
             state.copyWith(
               stage: UpdateStage.error,
               errorCode: 'signing_cert_mismatch',
-              errorMessage:
-                  'Installed APK signing certificate does not match the previous build.',
+              errorMessage: msg,
+              diagnosticError: _buildUpdateDiagnostic(
+                code: 'signing_cert_mismatch',
+                message: msg,
+                phase: 'post_install_verify',
+                stateCode: 'postInstallCertMismatch',
+              ),
+              clearActiveInstallSession: true,
             ),
           );
           break;
@@ -1345,6 +1882,7 @@ class LanUpdateService {
           clearPendingIfHealthy: false,
         );
         if (!dbHealthy) {
+          _emit(state.copyWith(clearActiveInstallSession: true));
           break;
         }
 
@@ -1376,34 +1914,68 @@ class LanUpdateService {
             clearDownloadedApkPath: true,
             clearAvailableManifest: true,
             clearError: true,
+            clearActiveInstallSession: true,
           ),
         );
         break;
 
       case 'install_cancelled':
+        if (_isStaleInstallEvent(
+          eventType: type!,
+          sessionId: sessionId,
+          attemptId: attemptId,
+        )) {
+          break;
+        }
+        _cancelInstallTimeoutTimer();
+        final cancelMessage = nativeStatusMessage ?? 'Installation cancelled.';
+        final cancelDiagnostic = PackageInstallerStatusMapper.fromNativeStatus(
+          nativeStatusCode ?? PackageInstallerStatusMapper.statusFailureAborted,
+          nativeMessage: cancelMessage,
+          phase: phase,
+          sessionId: sessionId ?? state.activeInstallSessionId,
+          attemptId: attemptId ?? state.activeInstallAttemptId,
+        );
         _emit(
           state.copyWith(
             stage: UpdateStage.cancelled,
             errorCode: 'install_cancelled',
-            errorMessage:
-                event['message']?.toString() ?? 'Installation cancelled.',
+            errorMessage: cancelMessage,
+            diagnosticError: cancelDiagnostic,
+            clearActiveInstallSession: true,
           ),
         );
         break;
 
       case 'install_failed':
-        final message = event['message']?.toString() ?? 'Installation failed.';
-        final status = event['status']?.toString() ?? 'install_failed';
+        if (_isStaleInstallEvent(
+          eventType: type!,
+          sessionId: sessionId,
+          attemptId: attemptId,
+        )) {
+          break;
+        }
+        _cancelInstallTimeoutTimer();
+        final diagnostic = PackageInstallerStatusMapper.fromNativeStatus(
+          nativeStatusCode,
+          nativeMessage: nativeStatusMessage,
+          phase: phase,
+          sessionId: sessionId ?? state.activeInstallSessionId,
+          attemptId: attemptId ?? state.activeInstallAttemptId,
+        );
+        final displayMessage = nativeStatusMessage ?? diagnostic.technicalCause;
         _emit(
           state.copyWith(
             stage: UpdateStage.error,
-            errorCode: status,
-            errorMessage: message,
+            errorCode: diagnostic.errorCode,
+            errorMessage: displayMessage,
+            diagnosticError: diagnostic,
+            clearActiveInstallSession: true,
           ),
         );
         await _notificationService.showUpdateFailedNotification(
           isArabic: _isArabic(),
-          reason: message,
+          reason: displayMessage,
         );
         break;
     }
@@ -1485,12 +2057,20 @@ class LanUpdateService {
           }
         }
       } else {
+        const msg =
+            'Post-update database integrity verification detected an issue.';
         _emit(
           state.copyWith(
             stage: UpdateStage.error,
             errorCode: 'db_integrity_failed',
-            errorMessage:
-                'Post-update database integrity verification detected an issue.',
+            errorMessage: msg,
+            diagnosticError: _buildUpdateDiagnostic(
+              code: 'db_integrity_failed',
+              message: msg,
+              phase: 'post_install_db_integrity',
+              stateCode: 'postInstallDbIntegrityFailed',
+            ),
+            clearActiveInstallSession: true,
           ),
         );
       }
@@ -1501,6 +2081,13 @@ class LanUpdateService {
           stage: UpdateStage.error,
           errorCode: 'db_integrity_error',
           errorMessage: e.toString(),
+          diagnosticError: _buildUpdateDiagnostic(
+            code: 'db_integrity_error',
+            message: e.toString(),
+            phase: 'post_install_db_integrity',
+            stateCode: 'postInstallDbIntegrityError',
+          ),
+          clearActiveInstallSession: true,
         ),
       );
       return false;

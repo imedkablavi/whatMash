@@ -16,12 +16,19 @@ import androidx.core.app.NotificationCompat
  */
 class UpdateInstallResultReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val sessionId = intent.getIntExtra(
+            PackageInstaller.EXTRA_SESSION_ID,
+            intent.getIntExtra(ApkInstallerManager.EXTRA_SESSION_ID, -1)
+        )
+        val sessionIdOrNull: Int? = if (sessionId >= 0) sessionId else null
+        val attemptId = intent.getStringExtra(ApkInstallerManager.EXTRA_ATTEMPT_ID) ?: ""
         val status = intent.getIntExtra(
             PackageInstaller.EXTRA_STATUS,
             PackageInstaller.STATUS_FAILURE
         )
         val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
         val versionName = intent.getStringExtra(ApkInstallerManager.EXTRA_VERSION_NAME) ?: ""
+        val (errorCode, nativeStatusName, retryable) = ApkInstallerManager.mapNativeStatus(status)
 
         when (status) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
@@ -37,11 +44,30 @@ class UpdateInstallResultReceiver : BroadcastReceiver() {
                         mapOf(
                             "type" to "install_failed",
                             "status" to status,
-                            "message" to "Missing installer confirmation intent."
+                            "message" to "Missing installer confirmation intent.",
+                            "errorCode" to "update_install_failed",
+                            "nativeStatusCode" to status,
+                            "nativeStatusName" to "STATUS_PENDING_USER_ACTION",
+                            "nativeStatusMessage" to "Missing installer confirmation intent.",
+                            "sessionId" to sessionIdOrNull,
+                            "attemptId" to attemptId,
+                            "phase" to "pending_user_action",
+                            "retryable" to true
                         )
                     )
                     return
                 }
+
+                MainActivity.emitUpdateEvent(
+                    mapOf(
+                        "type" to "install_pending_user_action",
+                        "sessionId" to sessionIdOrNull,
+                        "attemptId" to attemptId,
+                        "nativeStatusCode" to PackageInstaller.STATUS_PENDING_USER_ACTION,
+                        "nativeStatusName" to "STATUS_PENDING_USER_ACTION",
+                        "versionName" to versionName
+                    )
+                )
 
                 confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
@@ -57,7 +83,13 @@ class UpdateInstallResultReceiver : BroadcastReceiver() {
                 }
 
                 if (!launchedDirectly) {
-                    postInstallConfirmationNotification(context, confirmIntent, versionName)
+                    postInstallConfirmationNotification(
+                        context = context,
+                        confirmIntent = confirmIntent,
+                        versionName = versionName,
+                        sessionId = sessionId,
+                        attemptId = attemptId
+                    )
                 }
             }
 
@@ -65,26 +97,47 @@ class UpdateInstallResultReceiver : BroadcastReceiver() {
                 MainActivity.emitUpdateEvent(
                     mapOf(
                         "type" to "install_success",
-                        "versionName" to versionName
+                        "versionName" to versionName,
+                        "sessionId" to sessionIdOrNull,
+                        "attemptId" to attemptId,
+                        "nativeStatusCode" to PackageInstaller.STATUS_SUCCESS,
+                        "nativeStatusName" to "STATUS_SUCCESS"
                     )
                 )
             }
 
             PackageInstaller.STATUS_FAILURE_ABORTED -> {
+                val cancelledMessage = message ?: "Installation cancelled by user."
                 MainActivity.emitUpdateEvent(
                     mapOf(
                         "type" to "install_cancelled",
-                        "message" to (message ?: "Installation cancelled by user.")
+                        "status" to status,
+                        "message" to cancelledMessage,
+                        "errorCode" to errorCode,
+                        "nativeStatusCode" to status,
+                        "nativeStatusName" to nativeStatusName,
+                        "nativeStatusMessage" to cancelledMessage,
+                        "sessionId" to sessionIdOrNull,
+                        "attemptId" to attemptId,
+                        "retryable" to retryable
                     )
                 )
             }
 
             else -> {
+                val failureMessage = message ?: "Installation failed ($nativeStatusName)."
                 MainActivity.emitUpdateEvent(
                     mapOf(
                         "type" to "install_failed",
                         "status" to status,
-                        "message" to (message ?: "Installation failed.")
+                        "message" to failureMessage,
+                        "errorCode" to errorCode,
+                        "nativeStatusCode" to status,
+                        "nativeStatusName" to nativeStatusName,
+                        "nativeStatusMessage" to failureMessage,
+                        "sessionId" to sessionIdOrNull,
+                        "attemptId" to attemptId,
+                        "retryable" to retryable
                     )
                 )
             }
@@ -104,7 +157,9 @@ class UpdateInstallResultReceiver : BroadcastReceiver() {
     private fun postInstallConfirmationNotification(
         context: Context,
         confirmIntent: Intent,
-        versionName: String
+        versionName: String,
+        sessionId: Int,
+        attemptId: String
     ) {
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
             ?: return
@@ -120,9 +175,10 @@ class UpdateInstallResultReceiver : BroadcastReceiver() {
             manager.createNotificationChannel(channel)
         }
 
+        val notificationRequestCode = computeNotificationRequestCode(sessionId, attemptId)
         val tapIntent = PendingIntent.getActivity(
             context,
-            NOTIFICATION_REQUEST_CODE,
+            notificationRequestCode,
             confirmIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -143,15 +199,21 @@ class UpdateInstallResultReceiver : BroadcastReceiver() {
             .build()
 
         try {
-            manager.notify(NOTIFICATION_ID, notification)
+            manager.notify(notificationRequestCode, notification)
         } catch (_: SecurityException) {
             // POST_NOTIFICATIONS permission may be denied on API 33+.
         }
     }
 
+    private fun computeNotificationRequestCode(sessionId: Int, attemptId: String): Int {
+        val sessionPart = if (sessionId >= 0) sessionId else 0
+        val attemptPart = attemptId.hashCode()
+        val combined = (sessionPart xor attemptPart) and 0x7FFFFFFF
+        return if (combined == 0) BASE_NOTIFICATION_ID else combined
+    }
+
     companion object {
         private const val CHANNEL_ID = "whatmash_updates"
-        private const val NOTIFICATION_ID = 9102
-        private const val NOTIFICATION_REQUEST_CODE = 9102
+        private const val BASE_NOTIFICATION_ID = 9102
     }
 }

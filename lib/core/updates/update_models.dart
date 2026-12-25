@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import '../errors/diagnostic_error.dart';
+
 enum UpdateChannel {
   lanDev('lan_dev'),
   manual('manual'),
@@ -465,6 +467,10 @@ class LanUpdateState {
     this.totalBytes = 0,
     this.errorMessage,
     this.errorCode,
+    this.diagnosticError,
+    this.activeInstallSessionId,
+    this.activeInstallAttemptId,
+    this.pendingUserAction = false,
     this.discoveryStatus,
     this.isOnWifi = false,
     this.lastCheckedAt,
@@ -483,6 +489,10 @@ class LanUpdateState {
   final int totalBytes;
   final String? errorMessage;
   final String? errorCode;
+  final AppDiagnosticError? diagnosticError;
+  final int? activeInstallSessionId;
+  final String? activeInstallAttemptId;
+  final bool pendingUserAction;
   final String? discoveryStatus;
   final bool isOnWifi;
   final DateTime? lastCheckedAt;
@@ -520,6 +530,12 @@ class LanUpdateState {
     String? errorMessage,
     bool clearError = false,
     String? errorCode,
+    AppDiagnosticError? diagnosticError,
+    bool clearDiagnosticError = false,
+    int? activeInstallSessionId,
+    String? activeInstallAttemptId,
+    bool clearActiveInstallSession = false,
+    bool? pendingUserAction,
     String? discoveryStatus,
     bool clearDiscoveryStatus = false,
     bool? isOnWifi,
@@ -545,6 +561,18 @@ class LanUpdateState {
       totalBytes: totalBytes ?? this.totalBytes,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
       errorCode: clearError ? null : (errorCode ?? this.errorCode),
+      diagnosticError: (clearError || clearDiagnosticError)
+          ? diagnosticError
+          : (diagnosticError ?? this.diagnosticError),
+      activeInstallSessionId: clearActiveInstallSession
+          ? null
+          : (activeInstallSessionId ?? this.activeInstallSessionId),
+      activeInstallAttemptId: clearActiveInstallSession
+          ? null
+          : (activeInstallAttemptId ?? this.activeInstallAttemptId),
+      pendingUserAction: clearActiveInstallSession
+          ? false
+          : (pendingUserAction ?? this.pendingUserAction),
       discoveryStatus: clearDiscoveryStatus
           ? null
           : (discoveryStatus ?? this.discoveryStatus),

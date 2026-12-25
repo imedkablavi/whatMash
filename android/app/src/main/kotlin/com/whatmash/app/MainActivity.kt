@@ -30,7 +30,9 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.util.ArrayDeque
 import java.util.TimeZone
+import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -111,6 +113,33 @@ class MainActivity : FlutterFragmentActivity() {
             channel.setStreamHandler(object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                     updateEventSink = events
+                    if (events != null) {
+                        val queued = drainPendingUpdateEvents()
+                        if (queued.isNotEmpty()) {
+                            mainHandler.post {
+                                val activeSink = updateEventSink
+                                if (activeSink !== events) {
+                                    // Preserve FIFO order by re-inserting at head in reverse.
+                                    synchronized(pendingUpdateEvents) {
+                                        for (i in queued.indices.reversed()) {
+                                            pendingUpdateEvents.addFirst(queued[i])
+                                            while (pendingUpdateEvents.size > MAX_PENDING_UPDATE_EVENTS) {
+                                                pendingUpdateEvents.removeLast()
+                                            }
+                                        }
+                                    }
+                                    return@post
+                                }
+                                for (queuedEvent in queued) {
+                                    try {
+                                        activeSink.success(queuedEvent)
+                                    } catch (_: Exception) {
+                                        enqueuePendingUpdateEvent(queuedEvent)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     lanDiscoveryManager?.startWifiMonitoring()
                 }
 
@@ -127,6 +156,9 @@ class MainActivity : FlutterFragmentActivity() {
         eventSink = null
         navEventSink = null
         updateEventSink = null
+        synchronized(pendingUpdateEvents) {
+            pendingUpdateEvents.clear()
+        }
         lanDiscoveryManager?.dispose()
         lanDiscoveryManager = null
         updateIoExecutor?.shutdownNow()
@@ -373,6 +405,9 @@ class MainActivity : FlutterFragmentActivity() {
             "installApk" -> {
                 val apkPath = call.argument<String>("apkPath")
                 val versionName = call.argument<String>("versionName") ?: ""
+                val attemptId = call.argument<String>("attemptId")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: UUID.randomUUID().toString()
                 if (apkPath.isNullOrBlank()) {
                     result.error("INVALID_ARGS", "Expected non-empty 'apkPath'.", null)
                     return
@@ -384,25 +419,28 @@ class MainActivity : FlutterFragmentActivity() {
                         ApkInstallerManager.installApkWithPackageInstaller(
                             appCtx,
                             apkPath,
-                            versionName
+                            versionName,
+                            attemptId
                         )
                     )
                 } else {
                     try {
                         executor.execute {
-                            val started = ApkInstallerManager.installApkWithPackageInstaller(
+                            val launchResult = ApkInstallerManager.installApkWithPackageInstaller(
                                 appCtx,
                                 apkPath,
-                                versionName
+                                versionName,
+                                attemptId
                             )
-                            mainHandler.post { result.success(started) }
+                            mainHandler.post { result.success(launchResult) }
                         }
                     } catch (_: RejectedExecutionException) {
                         result.success(
                             ApkInstallerManager.installApkWithPackageInstaller(
                                 appCtx,
                                 apkPath,
-                                versionName
+                                versionName,
+                                attemptId
                             )
                         )
                     }
@@ -808,12 +846,43 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
 
+        private const val MAX_PENDING_UPDATE_EVENTS = 20
+        private val pendingUpdateEventsLock = Any()
+        private val pendingUpdateEvents = ArrayDeque<Map<String, Any?>>()
+
+        private fun enqueuePendingUpdateEvent(event: Map<String, Any?>) {
+            synchronized(pendingUpdateEventsLock) {
+                while (pendingUpdateEvents.size >= MAX_PENDING_UPDATE_EVENTS) {
+                    pendingUpdateEvents.removeFirst()
+                }
+                pendingUpdateEvents.addLast(event)
+            }
+        }
+
+        private fun drainPendingUpdateEvents(): List<Map<String, Any?>> {
+            synchronized(pendingUpdateEventsLock) {
+                if (pendingUpdateEvents.isEmpty()) return emptyList()
+                val copy = ArrayList<Map<String, Any?>>(pendingUpdateEvents)
+                pendingUpdateEvents.clear()
+                return copy
+            }
+        }
+
         fun emitUpdateEvent(event: Map<String, Any?>) {
+            if (updateEventSink == null) {
+                enqueuePendingUpdateEvent(event)
+                return
+            }
             mainHandler.post {
+                val activeSink = updateEventSink
+                if (activeSink == null) {
+                    enqueuePendingUpdateEvent(event)
+                    return@post
+                }
                 try {
-                    updateEventSink?.success(event)
+                    activeSink.success(event)
                 } catch (_: Exception) {
-                    // Ignore transient sink errors if Flutter engine is detaching.
+                    enqueuePendingUpdateEvent(event)
                 }
             }
         }
