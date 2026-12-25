@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_summary_label">WhatMash Özeti</string>
+    <string name="widget_summary_description">Aylık gelir, gider ve abonelik özeti</string>
+    <string name="widget_refresh_description">Özet widget\'ını yenile</string>
+    <string name="widget_label_income_fallback">Gelir</string>
+    <string name="widget_label_outcome_fallback">Gider</string>
+    <string name="widget_label_subscriptions_fallback">Abonelikler</string>
+    <string name="widget_offline_hint_fallback">Senkronize etmek için uygulamayı açın</string>
+</resources>

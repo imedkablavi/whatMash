@@ -1,0 +1,6 @@
+# Copy this file to android/key.properties (git-ignored) and fill in your local keystore details.
+# NEVER commit android/key.properties or any *.jks / *.keystore file.
+storeFile=../keystore/whatmash-release.jks
+storePassword=REPLACE_WITH_STORE_PASSWORD
+keyAlias=whatmash
+keyPassword=REPLACE_WITH_KEY_PASSWORD

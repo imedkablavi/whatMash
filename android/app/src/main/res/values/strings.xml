@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_summary_label">WhatMash Summary</string>
+    <string name="widget_summary_description">Monthly income, expenses, and subscriptions summary</string>
+    <string name="widget_refresh_description">Refresh summary widget</string>
+    <string name="widget_label_income_fallback">Income</string>
+    <string name="widget_label_outcome_fallback">Expenses</string>
+    <string name="widget_label_subscriptions_fallback">Subscriptions</string>
+    <string name="widget_offline_hint_fallback">Open app to sync</string>
+</resources>

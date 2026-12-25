@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Block cleartext HTTP everywhere. LAN developer updates use HTTPS with
+         pinned certificate verification in Dart; no external cleartext traffic
+         is ever permitted. -->
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

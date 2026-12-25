@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_summary_label">ملخص WhatMash</string>
+    <string name="widget_summary_description">ملخص الدخل والمصروفات والاشتراكات الشهري</string>
+    <string name="widget_refresh_description">تحديث ودجت الملخص</string>
+    <string name="widget_label_income_fallback">الدخل</string>
+    <string name="widget_label_outcome_fallback">المصروفات</string>
+    <string name="widget_label_subscriptions_fallback">الاشتراكات</string>
+    <string name="widget_offline_hint_fallback">افتح التطبيق للمزامنة</string>
+</resources>

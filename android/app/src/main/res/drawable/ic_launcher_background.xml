@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Deep Emerald base -->
+    <path
+        android:fillColor="#0F766E"
+        android:pathData="M0,0h108v108h-108z" />
+    <!-- Subtle darker emerald lower-right depth plane -->
+    <path
+        android:fillColor="#115E59"
+        android:pathData="M0,80 L108,34 L108,108 L0,108 Z" />
+    <!-- Subtle mint ambient glow circle in upper-left -->
+    <path
+        android:fillColor="#1A5EEAD4"
+        android:pathData="M24,-10 A56,56 0 1,1 23.99,-10 Z" />
+</vector>

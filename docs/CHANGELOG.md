@@ -1,0 +1,64 @@
+# Changelog
+
+## 2.1.0+7 — 2026-12-25
+### Fixed
+- **Real Ziraat Bankası XLSX Import Repair**:
+  - Stripped UTF-8 BOM (`\xEF\xBB\xBF`) before XML parsing in `GenericExcelStatementParser` and normalized `t="n"` numeric cells (preserving implicit positional cells and `xl/worksheets/sheet.xml`).
+  - Added 5-column Ziraat XLSX header recognition (`Tarih`, `Fiş No`, `Açıklama`, `İşlem Tutarı`, `Bakiye`) + `Hesap Numarası`/`IBAN` metadata extraction.
+  - Cleared `missing_currency` uncertainty (only) upon explicit account mapping for currency-less Ziraat exports while preserving currency-conflict blocks.
+  - Added newest-first/oldest-first running-balance chain validator (`chainMismatchCount`) and inferred opening balance provenance (`inferred_from_oldest_row`).
+  - Added missing Turkish fee keywords (`mesaj ucreti`, `bildirim ucreti`, `sms ucreti`, `iletim ucreti`, `masraf`, `vergi`).
+  - Replaced bare `batchId/fileId/rowIndex` dedupe key with deterministic account-scoped composite fingerprint so re-imports match 404/404 without collapsing legitimate shared `Fiş No` fee rows.
+  - Excluded `bankFee` from transfer matching and tightened heuristic pairing so all 98 Ziraat Virman rows match into 49 exact 1-to-1 transfers (net `0.00 TRY`, 0 false positives).
+- **Idempotent Schema Migrations**: Added `_addColumnIfMissing` checking `PRAGMA table_info` in `AppDatabase.runMigrations` so sequential `v1→v6` upgrades never hit duplicate-column errors.
+- **LanDiagnosticsScreen Widget Fix**: Replaced `Container` wrapping `SwitchListTile.adaptive` with `Material`.
+
+### Added
+- **Drift Schema v6 (36 tables)** & **Backup v6** (v1–v5 backward compatible): opening-balance anchor/provenance/reconciliation/archive columns on `accounts`, void/reversal columns on `transactions`, chain/rollback columns on `statement_import_files`, plus `exchange_rates` and `diagnostic_session_logs`.
+- **Centralized `BalanceService`**: Single source of truth across `BankAccountRepository`, `ReportService`, and `WidgetSyncService`, supporting effective `openingBalanceDate` anchors, voided-tx exclusion, Archive/Restore, deletion impact preview, and atomic `rollbackCommittedBatch`.
+- **Secure Wi-Fi LAN Diagnostic Session (`/settings/diagnostics`) & Node.js CLI/MCP Bridge (`scripts/lan-diagnostics-bridge/`)**: OFF-by-default, pure-Dart ECDSA P-256 pinned TLS, single-use pairing secret, TTL auto-expiry, rate limits, 11 allowlisted read-only non-PII tools, and persistent session audit log.
+- **Offline-First TRY/USD Reference Exchange Rates (`/exchange-rates`)**: Exact `BigInt` scaled-integer arithmetic (`scale = 10000`), TCMB XML fetch & caching, manual override, honest stale warnings, and informational USD total strip on Dashboard.
+- **PII-Sanitized Golden Fixtures** (`test/fixtures/ziraat_sanitized/`, 0 PII leaks) + new reports (`FINANCIAL_AUDIT_ROOT_CAUSE.md`, `ZIRAAT_PARSER_REPORT.md`, `LAN_DIAGNOSTICS_SECURITY.md`, `EXCHANGE_RATE_GUIDE.md`).
+
+## 2.0.0+6 — 2026-12-25
+### Added
+- **Drift Schema v5** (34 tables, additive migration from v4 with 9 Drift indexes + 2 composite `transactions` indexes): `budgets`, `budget_periods`, `calendar_events`, `savings_goals`, `savings_contributions`, `receipt_attachments`, `transaction_allocations`, `monthly_review_snapshots`.
+- **Monthly Budget Management (`/budgets`)**: TRY/USD separated category/account limits, 80%/100% alerts (`13000+`), non-negative rollover, split-aware spending, MoM comparisons.
+- **Unified Financial & Personal Calendar (`/calendar`)**: Read-only aggregator across Todo, recurring income/expenses, debt installments, subscriptions, confirmed transactions, and custom recurring events (`14000+`). Month-end & leap-year safe.
+- **Savings Goals (`/savings`, `/savings/:id`)**: Virtual allocations (balance untouched) and linked-account internal transfers (never expenses), TRY/USD separated, auto-completion & rollback.
+- **Offline Financial Insights (`/insights`)**: 9 deterministic local detectors with AR/TR calculation transparency, baselines, supporting IDs, and factual-only subscription reporting.
+- **Receipt & Document Manager (`/receipts`)**: App-private storage (`filesEncryptedAtRest = false`), 15 MB cap, SHA-256 verification, native Kotlin `FileProvider` camera capture & bounded `BitmapFactory` `inSampleSize` thumbnails, orphan cleanup, linked-delete confirmation.
+- **Split Transactions (`SplitAllocationSheet`)**: Exact minor-unit multi-category allocations on `expense`/`income` transactions (parent affects balance once); split-aware reports, budgets, insights, and reviews.
+- **Monthly Financial Review (`/monthly-review`)**: Read-only monthly snapshots with deterministic SHA-256 staleness invalidation and CSV (UTF-8 BOM + formula guard), XLSX (5-sheet OOXML), and PDF (`%PDF-1.4`) exports.
+- **Todo Weekly Stats Polish**: Added `TodoRepository.getCompletionStatistics()` (7-day breakdown & recent completed history) and collapsible stats card in `TodoHomeScreen`.
+- **Backup v5**: Exports/restores all 34 tables plus receipt attachments (base64 + SHA-256 verified, 50 MB cap) while remaining backward compatible with v1–v4 backups.
+- **Quality & Audit Reports**: Added `performance_regression_test.dart`, `tool/profile_audit.dart`, `PERFORMANCE_AUDIT.md`, `SECURITY_AUDIT.md`, `FEATURE_ACCEPTANCE_REPORT.md`, `DATABASE_MIGRATION_REPORT.md`, `MASTER_ROADMAP.md`.
+
+### Security & Hardening
+- Added explicit file-size, archive entry count, and uncompressed/decompressed byte caps to XLSX, PDF, and CSV statement parsers (rem. **H-1**).
+- Bounded PBKDF2 iterations (`10,000–500,000`), added pre-decode base64 size checks, and tightened `_validateSafeRelativePath` against control characters and `.` segments in `BackupService` (rem. **M-1**, **M-3**).
+- Added `RejectedExecutionException` guards around `updateIoExecutor` and cleared all pending permission results in `MainActivity.cleanUpFlutterEngine`.
+
+## 1.4.0+5 — 2026-12-25
+### Added
+- **Todo — مهامي (Görevlerim) Personal Task Management Module**:
+  - Drift schema **v4** migration adding `todo_categories` (10 built-in bilingual categories + unlimited custom categories), indexed `todo_tasks` (`idx_todo_tasks_status_due`, `idx_todo_tasks_category`), and singleton `todo_notification_settings`.
+  - Bilingual reusable quick-add suggestions (`lib/core/todo/todo_templates.dart`) plus user-saved custom templates — never auto-creates tasks.
+  - Full task lifecycle: custom tasks, descriptions, notes, priority (`low`/`medium`/`high`), 5 statuses (`pending`/`in_progress`/`completed`/`postponed`/`cancelled`), due dates, reminders, quick filters (`today`/`tomorrow`/`thisWeek`/`upcoming`/`all`/`completed`), sorting (`priority`/`dueDate`/`createdAt`), and category archiving preserving history.
+  - Local Todo notifications on dedicated channel `whatmash_todo` (IDs `10000`–`12899`): exact reminder, upcoming lead-time, overdue daily reminder, duplicate prevention, auto-cancel on complete/cancel, and deep-link tap opening `/todo/:id`.
+  - 5 dedicated Arabic RTL / Turkish LTR Material 3 screens (`/todo`, `/todo/new`, `/todo/:id/edit`, `/todo/:id`, `/todo/categories`, `/todo/settings`).
+  - Dashboard **Todo Summary Card** + AppBar checklist shortcut + Settings link — preserving the 5-tab bottom bar, the 3 financial indicators, and the Android home-screen financial widget untouched.
+  - `BackupService` v4 exporting all 25 data tables with Todo record validation and backward-compatible restore for v1, v2, and v3 backups.
+  - Updated `scripts/build-and-publish-lan.sh` default `DB_SCHEMA_VERSION=4`.
+
+## 1.3.0+4 — 2026-12-25
+- Multi-Bank, Multi-Account Statement Import & Financial Reconciliation (Drift v3, 8 modular parsers, duplicate/transfer/reconciliation/pattern engines, 6-step wizard, Backup v3).
+
+## 1.2.0+3 — 2026-12-25
+- Secure LAN Auto-Update System (one-command publisher, read-only pinned HTTPS LAN server, mDNS/NSD discovery, Ed25519 manifest signing, `PackageInstaller`, `Settings → Developer Updates`).
+
+## 1.1.0+2 — 2026-12-25
+- Three Separate Financial Indicators, recurring income/expenses, subscription management, Drift v2, Android Home Screen Summary Widget.
+
+## 1.0.0+1 — 2026-12-25
+- Initial offline-first personal finance & debt management Android app (`com.whatmash.app`).

@@ -1,0 +1,1402 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart' as crypto;
+import 'package:drift/drift.dart';
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../core/updates/manifest_verifier.dart';
+import '../core/updates/update_models.dart';
+import '../core/updates/update_public_key.dart';
+import '../data/database/app_database.dart';
+import 'backup_service.dart';
+import 'native_bridge_service.dart';
+import 'notification_service.dart';
+
+typedef UpdateHttpClientFactory =
+    HttpClient Function({String? pinnedCertSha256});
+
+class _UpdateFlowException implements Exception {
+  const _UpdateFlowException(
+    this.code,
+    this.message, {
+    this.isCancelled = false,
+  });
+
+  final String code;
+  final String message;
+  final bool isCancelled;
+
+  @override
+  String toString() => message;
+}
+
+class LanUpdateService {
+  LanUpdateService({
+    required this._db,
+    required this._nativeBridge,
+    required this._backupService,
+    required this._notificationService,
+    this._prefs,
+    ManifestVerifier? manifestVerifier,
+    this._httpClientFactory,
+    this._downloadDirOverride,
+    this._preUpdateBackupDirOverride,
+    this._allowLoopbackForTesting = false,
+    this._isArabicProvider,
+  }) : _manifestVerifier = manifestVerifier ?? ManifestVerifier();
+
+  final AppDatabase _db;
+  final NativeBridgeService _nativeBridge;
+  final BackupService _backupService;
+  final NotificationService _notificationService;
+  SharedPreferences? _prefs;
+  final ManifestVerifier _manifestVerifier;
+  final UpdateHttpClientFactory? _httpClientFactory;
+  final Directory? _downloadDirOverride;
+  final Directory? _preUpdateBackupDirOverride;
+  final bool _allowLoopbackForTesting;
+  final bool Function()? _isArabicProvider;
+
+  static const String _prefChannel = 'lan_update_channel';
+  static const String _prefAutoCheckOnOpen = 'lan_update_auto_check_on_open';
+  static const String _prefAutoDownloadOnWifi =
+      'lan_update_auto_download_on_wifi';
+  static const String _prefManualHost = 'lan_update_manual_host';
+  static const String _prefManualPort = 'lan_update_manual_port';
+  static const String _prefManualUseHttp = 'lan_update_manual_use_http';
+  static const String _prefManualCertPin = 'lan_update_manual_cert_pin_sha256';
+  static const String _prefLastCheckedAt = 'lan_update_last_checked_at';
+  static const String _prefLastInstalledAt = 'lan_update_last_installed_at';
+  static const String _prefHighestVerifiedVersionCode =
+      'lan_update_highest_verified_version_code';
+  static const String _prefPreUpdateBackupKey =
+      'lan_update_pre_update_backup_key';
+  static const String _settingPendingUpdateVersionCode =
+      'pending_update_version_code';
+
+  static const int _maxManifestBytes = 256 * 1024;
+  static const int _storageHeadroomBytes = 25 * 1024 * 1024;
+  static const int _maxPreUpdateBackupsToKeep = 3;
+
+  final ValueNotifier<LanUpdateState> stateNotifier =
+      ValueNotifier<LanUpdateState>(const LanUpdateState());
+
+  LanUpdateState get state => stateNotifier.value;
+
+  bool _isChecking = false;
+  bool _isDownloading = false;
+  bool _downloadCancelled = false;
+  String? _downloadCancelReason;
+  String? _activeDownloadWifiFingerprint;
+  String? _lastWifiFingerprint;
+  HttpClient? _activeHttpClient;
+  bool _disposed = false;
+
+  void _emit(LanUpdateState next) {
+    if (_disposed) return;
+    stateNotifier.value = next;
+  }
+
+  void dispose() {
+    _disposed = true;
+    _activeHttpClient?.close(force: true);
+    _activeHttpClient = null;
+    stateNotifier.dispose();
+  }
+
+  bool _isArabic() => _isArabicProvider?.call() ?? true;
+
+  Future<SharedPreferences> _ensurePrefs() async {
+    return _prefs ??= await SharedPreferences.getInstance();
+  }
+
+  HttpClient _createHttpClient({String? pinnedCertSha256}) {
+    if (_httpClientFactory != null) {
+      return _httpClientFactory(pinnedCertSha256: pinnedCertSha256);
+    }
+    return createPinnedHttpClient(
+      pinnedCertSha256: pinnedCertSha256,
+      allowLoopback: _allowLoopbackForTesting,
+    );
+  }
+
+  /// Default TLS-pinned HTTP client factory. Rejects ANY untrusted certificate
+  /// unless the server host is an allowed LAN IP AND the certificate's SHA-256
+  /// DER fingerprint matches [pinnedCertSha256] using constant-time comparison.
+  static HttpClient createPinnedHttpClient({
+    String? pinnedCertSha256,
+    bool allowLoopback = false,
+  }) {
+    final normalizedPin = normalizeSha256(pinnedCertSha256);
+    final client = HttpClient();
+    client.connectionTimeout = const Duration(seconds: 10);
+    client.idleTimeout = const Duration(seconds: 10);
+    client.badCertificateCallback =
+        (X509Certificate cert, String host, int port) {
+          if (!LanAddressValidator.isAllowedLanHost(
+            host,
+            allowLoopback: allowLoopback,
+          )) {
+            return false;
+          }
+          if (normalizedPin == null || normalizedPin.length != 64) {
+            return false;
+          }
+          final certDigest = crypto.sha256
+              .convert(cert.der)
+              .toString()
+              .toLowerCase();
+          return _constantTimeEquals(certDigest, normalizedPin);
+        };
+    return client;
+  }
+
+  static String? normalizeSha256(String? raw) {
+    if (raw == null) return null;
+    final clean = raw
+        .replaceAll(':', '')
+        .replaceAll(' ', '')
+        .trim()
+        .toLowerCase();
+    if (clean.isEmpty) return null;
+    return clean;
+  }
+
+  static bool _constantTimeEquals(String a, String b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+    }
+    return diff == 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Settings & Initial Hydration
+  // ---------------------------------------------------------------------------
+
+  Future<LanUpdateSettings> loadSettings() async {
+    final prefs = await _ensurePrefs();
+    final channel = UpdateChannel.fromWire(prefs.getString(_prefChannel));
+    final autoCheck = prefs.getBool(_prefAutoCheckOnOpen) ?? false;
+    final autoDownload = prefs.getBool(_prefAutoDownloadOnWifi) ?? false;
+    final manualHost = prefs.getString(_prefManualHost);
+    final manualPort = prefs.getInt(_prefManualPort) ?? 8443;
+    final manualUseHttp = prefs.getBool(_prefManualUseHttp) ?? false;
+    final manualCertPin = prefs.getString(_prefManualCertPin);
+    final lastCheckedStr = prefs.getString(_prefLastCheckedAt);
+    final lastInstalledStr = prefs.getString(_prefLastInstalledAt);
+    final highestCode = prefs.getInt(_prefHighestVerifiedVersionCode) ?? 0;
+
+    final loaded = LanUpdateSettings(
+      channel: channel,
+      autoCheckOnOpen: autoCheck,
+      autoDownloadOnWifi: autoDownload,
+      manualHost: (manualHost != null && manualHost.trim().isNotEmpty)
+          ? manualHost.trim()
+          : null,
+      manualPort: (manualPort > 0 && manualPort <= 65535) ? manualPort : 8443,
+      manualUseHttp: manualUseHttp,
+      manualCertPinSha256:
+          (manualCertPin != null && manualCertPin.trim().isNotEmpty)
+          ? manualCertPin.trim()
+          : null,
+      lastCheckedAt: lastCheckedStr != null
+          ? DateTime.tryParse(lastCheckedStr)
+          : null,
+      lastInstalledAt: lastInstalledStr != null
+          ? DateTime.tryParse(lastInstalledStr)
+          : null,
+      highestVerifiedVersionCode: highestCode < 0 ? 0 : highestCode,
+    );
+
+    _emit(
+      state.copyWith(
+        settings: loaded,
+        lastCheckedAt: loaded.lastCheckedAt,
+        lastInstalledAt: loaded.lastInstalledAt,
+      ),
+    );
+    return loaded;
+  }
+
+  Future<void> saveSettings(LanUpdateSettings settings) async {
+    final prefs = await _ensurePrefs();
+    await prefs.setString(_prefChannel, settings.channel.wireValue);
+    await prefs.setBool(_prefAutoCheckOnOpen, settings.autoCheckOnOpen);
+    await prefs.setBool(_prefAutoDownloadOnWifi, settings.autoDownloadOnWifi);
+
+    if (settings.hasManualServer) {
+      await prefs.setString(_prefManualHost, settings.manualHost!.trim());
+      await prefs.setInt(_prefManualPort, settings.manualPort);
+      await prefs.setBool(_prefManualUseHttp, settings.manualUseHttp);
+    } else {
+      await prefs.remove(_prefManualHost);
+      await prefs.remove(_prefManualPort);
+      await prefs.remove(_prefManualUseHttp);
+    }
+
+    if (settings.manualCertPinSha256 != null &&
+        settings.manualCertPinSha256!.trim().isNotEmpty) {
+      await prefs.setString(
+        _prefManualCertPin,
+        settings.manualCertPinSha256!.trim(),
+      );
+    } else {
+      await prefs.remove(_prefManualCertPin);
+    }
+
+    if (settings.lastCheckedAt != null) {
+      await prefs.setString(
+        _prefLastCheckedAt,
+        settings.lastCheckedAt!.toUtc().toIso8601String(),
+      );
+    } else {
+      await prefs.remove(_prefLastCheckedAt);
+    }
+
+    if (settings.lastInstalledAt != null) {
+      await prefs.setString(
+        _prefLastInstalledAt,
+        settings.lastInstalledAt!.toUtc().toIso8601String(),
+      );
+    } else {
+      await prefs.remove(_prefLastInstalledAt);
+    }
+
+    await prefs.setInt(
+      _prefHighestVerifiedVersionCode,
+      settings.highestVerifiedVersionCode,
+    );
+
+    final previous = state.settings;
+    final endpointChanged =
+        previous.channel != settings.channel ||
+        previous.manualHost?.trim() != settings.manualHost?.trim() ||
+        previous.manualPort != settings.manualPort ||
+        previous.manualUseHttp != settings.manualUseHttp ||
+        previous.manualCertPinSha256?.trim().toLowerCase() !=
+            settings.manualCertPinSha256?.trim().toLowerCase();
+
+    _emit(
+      state.copyWith(
+        settings: settings,
+        lastCheckedAt: settings.lastCheckedAt,
+        lastInstalledAt: settings.lastInstalledAt,
+        clearDiscoveredServer: endpointChanged,
+        clearAvailableManifest: previous.channel != settings.channel,
+      ),
+    );
+  }
+
+  Future<void> refreshEnvironmentStatus() async {
+    final settings = await loadSettings();
+    final installed = await _nativeBridge.getInstalledAppInfo();
+    final onWifi = _allowLoopbackForTesting || await _nativeBridge.isOnWifi();
+    final localNetOk = await _nativeBridge.isLocalNetworkPermissionGranted();
+    final canInstall = await _nativeBridge.canRequestPackageInstalls();
+    _lastWifiFingerprint = await _nativeBridge.getWifiNetworkFingerprint();
+
+    _emit(
+      state.copyWith(
+        settings: settings,
+        installedInfo: installed ?? state.installedInfo,
+        isOnWifi: onWifi,
+        needsLocalNetworkPermission: !localNetOk,
+        needsInstallPermission: !canInstall,
+      ),
+    );
+  }
+
+  Future<bool> requestLocalNetworkPermission() async {
+    final granted = await _nativeBridge.requestLocalNetworkPermission();
+    _emit(state.copyWith(needsLocalNetworkPermission: !granted));
+    return granted;
+  }
+
+  Future<bool> openUnknownSourcesSettings() async {
+    final opened = await _nativeBridge.openUnknownSourcesSettings();
+    final canInstall = await _nativeBridge.canRequestPackageInstalls();
+    _emit(state.copyWith(needsInstallPermission: !canInstall));
+    return opened;
+  }
+
+  Future<void> refreshInstallPermission() async {
+    final canInstall = await _nativeBridge.canRequestPackageInstalls();
+    _emit(state.copyWith(needsInstallPermission: !canInstall));
+  }
+
+  DiscoveredUpdateServer? _buildManualFallbackServer(
+    LanUpdateSettings settings,
+  ) {
+    if (!settings.hasManualServer) return null;
+    final host = settings.manualHost!.trim();
+    if (!LanAddressValidator.isAllowedLanHost(
+      host,
+      allowLoopback: _allowLoopbackForTesting,
+    )) {
+      return null;
+    }
+    return DiscoveredUpdateServer(
+      serviceName: 'manual',
+      host: host,
+      port: settings.manualPort,
+      protocol: settings.manualUseHttp ? 'http' : 'https',
+      packageId: UpdatePublicKey.expectedPackageId,
+      channel: settings.channel == UpdateChannel.lanDev ? 'lan_dev' : 'manual',
+      certPinSha256: settings.manualCertPinSha256,
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // LAN Server Discovery
+  // ---------------------------------------------------------------------------
+
+  Future<DiscoveredUpdateServer?> discoverServer({
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final settings = await loadSettings();
+    final onWifi = _allowLoopbackForTesting || await _nativeBridge.isOnWifi();
+    if (!onWifi) {
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.error,
+          isOnWifi: false,
+          errorCode: 'wifi_required',
+          errorMessage:
+              'Wi-Fi connection is required for LAN update discovery.',
+          discoveryStatus: 'wifi_required',
+        ),
+      );
+      return null;
+    }
+
+    final localNetGranted =
+        _allowLoopbackForTesting ||
+        await _nativeBridge.isLocalNetworkPermissionGranted();
+    _emit(
+      state.copyWith(
+        stage: UpdateStage.discovering,
+        isOnWifi: true,
+        needsLocalNetworkPermission: !localNetGranted,
+        clearError: true,
+        discoveryStatus: 'discovering',
+      ),
+    );
+
+    DiscoveredUpdateServer? found;
+    final completer = Completer<DiscoveredUpdateServer?>();
+    StreamSubscription<Map<dynamic, dynamic>>? sub;
+    Timer? timer;
+
+    try {
+      sub = _nativeBridge.updateEventsStream.listen((event) {
+        final type = event['type']?.toString();
+        if (type == 'server_discovered') {
+          final candidate = DiscoveredUpdateServer.fromEventMap(event);
+          final hostAllowed = LanAddressValidator.isAllowedLanHost(
+            candidate.host,
+            allowLoopback: _allowLoopbackForTesting,
+          );
+          final portValid = candidate.port > 0 && candidate.port <= 65535;
+          final packageMatches =
+              candidate.packageId == UpdatePublicKey.expectedPackageId;
+          final channelMatches =
+              candidate.channel.isEmpty ||
+              candidate.channel == settings.channel.wireValue ||
+              (settings.channel == UpdateChannel.manual &&
+                  candidate.channel == 'lan_dev');
+
+          if (hostAllowed && portValid && packageMatches && channelMatches) {
+            found = candidate;
+            if (!completer.isCompleted) {
+              completer.complete(candidate);
+            }
+          }
+        } else if (type == 'discovery_finished') {
+          if (!completer.isCompleted) {
+            completer.complete(found);
+          }
+        }
+      });
+
+      final started = await _nativeBridge.startLanDiscovery(
+        timeoutMs: timeout.inMilliseconds,
+      );
+      if (!started && !completer.isCompleted) {
+        completer.complete(null);
+      }
+
+      timer = Timer(timeout, () {
+        if (!completer.isCompleted) {
+          completer.complete(found);
+        }
+      });
+
+      found = await completer.future;
+    } catch (_) {
+      found = null;
+    } finally {
+      timer?.cancel();
+      await sub?.cancel();
+      await _nativeBridge.stopLanDiscovery();
+    }
+
+    if (found == null) {
+      final manual = _buildManualFallbackServer(settings);
+      if (manual != null) {
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.idle,
+            discoveredServer: manual,
+            discoveryStatus: 'manual_fallback',
+            clearError: true,
+          ),
+        );
+        return manual;
+      }
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.idle,
+          clearDiscoveredServer: true,
+          discoveryStatus: 'not_found',
+        ),
+      );
+      return null;
+    }
+
+    _emit(
+      state.copyWith(
+        stage: UpdateStage.idle,
+        discoveredServer: found,
+        discoveryStatus: 'found',
+        clearError: true,
+      ),
+    );
+    return found;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Manifest Check & Verification
+  // ---------------------------------------------------------------------------
+
+  Future<UpdateManifest?> checkForUpdate({bool isManual = false}) async {
+    if (_isChecking || _isDownloading) return null;
+    _isChecking = true;
+
+    try {
+      final settings = await loadSettings();
+      if (settings.channel == UpdateChannel.disabled) {
+        return null;
+      }
+      if (settings.channel == UpdateChannel.manual && !isManual) {
+        return null;
+      }
+
+      final onWifi = _allowLoopbackForTesting || await _nativeBridge.isOnWifi();
+      if (!onWifi) {
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            isOnWifi: false,
+            errorCode: 'wifi_required',
+            errorMessage: 'Wi-Fi connection is required to check for updates.',
+          ),
+        );
+        return null;
+      }
+
+      final installed = await _nativeBridge.getInstalledAppInfo();
+      if (installed == null || installed.packageId.isEmpty) {
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            errorCode: 'installed_info_unavailable',
+            errorMessage: 'Could not read installed app version info.',
+          ),
+        );
+        return null;
+      }
+
+      _emit(
+        state.copyWith(
+          installedInfo: installed,
+          isOnWifi: true,
+          clearError: true,
+          stage: UpdateStage.checking,
+        ),
+      );
+
+      var server = state.discoveredServer;
+      if (server == null ||
+          !LanAddressValidator.isAllowedLanHost(
+            server.host,
+            allowLoopback: _allowLoopbackForTesting,
+          )) {
+        server = _buildManualFallbackServer(settings);
+      }
+      server ??= await discoverServer();
+      if (server == null) {
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            errorCode: 'server_not_found',
+            errorMessage:
+                'Update server not found on the current Wi-Fi network.',
+            discoveryStatus: 'not_found',
+          ),
+        );
+        return null;
+      }
+
+      if (!LanAddressValidator.isAllowedLanHost(
+        server.host,
+        allowLoopback: _allowLoopbackForTesting,
+      )) {
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            errorCode: 'disallowed_host',
+            errorMessage: 'Update server host is not an allowed LAN address.',
+          ),
+        );
+        return null;
+      }
+
+      final channelName = settings.channel == UpdateChannel.lanDev
+          ? 'lan_dev'
+          : (RegExp(r'^[a-zA-Z0-9_-]{1,32}$').hasMatch(server.channel)
+                ? server.channel
+                : 'lan_dev');
+
+      final manifestUri = Uri.parse(
+        '${server.baseUrl}/channels/$channelName/manifest.json',
+      );
+      if (!LanAddressValidator.isAllowedLanHost(
+        manifestUri.host,
+        allowLoopback: _allowLoopbackForTesting,
+      )) {
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            errorCode: 'disallowed_host',
+            errorMessage: 'Manifest URL resolved to a non-LAN host.',
+          ),
+        );
+        return null;
+      }
+
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.checking,
+          discoveredServer: server,
+          clearError: true,
+        ),
+      );
+
+      final rawJsonText = await _fetchManifestJson(
+        manifestUri,
+        pinnedCertSha256: server.certPinSha256,
+      );
+      final decoded = jsonDecode(rawJsonText);
+      if (decoded is! Map<String, dynamic>) {
+        throw const _UpdateFlowException(
+          'invalid_manifest',
+          'Manifest response is not a JSON object.',
+        );
+      }
+
+      final verification = await _manifestVerifier.verify(
+        rawManifest: decoded,
+        installedVersionCode: installed.versionCode,
+        highestVerifiedVersionCode: settings.highestVerifiedVersionCode,
+        expectedChannel: channelName,
+      );
+
+      final now = DateTime.now().toUtc();
+      if (!verification.isValid) {
+        if (verification.errorCode == 'same_version') {
+          final updatedSettings = settings.copyWith(lastCheckedAt: now);
+          await saveSettings(updatedSettings);
+          _emit(
+            state.copyWith(
+              stage: UpdateStage.upToDate,
+              clearAvailableManifest: true,
+              clearError: true,
+              lastCheckedAt: now,
+            ),
+          );
+          return null;
+        }
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            errorCode: verification.errorCode,
+            errorMessage: verification.errorMessage,
+          ),
+        );
+        return null;
+      }
+
+      final manifest = verification.manifest!;
+      final updatedSettings = settings.copyWith(
+        lastCheckedAt: now,
+        highestVerifiedVersionCode:
+            manifest.versionCode > settings.highestVerifiedVersionCode
+            ? manifest.versionCode
+            : settings.highestVerifiedVersionCode,
+      );
+      await saveSettings(updatedSettings);
+
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.available,
+          settings: updatedSettings,
+          availableManifest: manifest,
+          lastCheckedAt: now,
+          clearError: true,
+          clearDownloadedApkPath: true,
+          bytesReceived: 0,
+          totalBytes: manifest.apkFileSize,
+        ),
+      );
+      return manifest;
+    } on _UpdateFlowException catch (e) {
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.error,
+          errorCode: e.code,
+          errorMessage: e.message,
+        ),
+      );
+      return null;
+    } catch (e) {
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.error,
+          errorCode: 'check_failed',
+          errorMessage: e.toString(),
+        ),
+      );
+      return null;
+    } finally {
+      _isChecking = false;
+    }
+  }
+
+  Future<String> _fetchManifestJson(Uri uri, {String? pinnedCertSha256}) async {
+    final client = _createHttpClient(pinnedCertSha256: pinnedCertSha256);
+    try {
+      final request = await client.getUrl(uri);
+      request.followRedirects = false;
+      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      final response = await request.close();
+      if (response.statusCode != HttpStatus.ok) {
+        throw _UpdateFlowException(
+          'http_${response.statusCode}',
+          'Server returned HTTP ${response.statusCode} for manifest.',
+        );
+      }
+
+      final bytes = <int>[];
+      await for (final chunk in response) {
+        bytes.addAll(chunk);
+        if (bytes.length > _maxManifestBytes) {
+          throw const _UpdateFlowException(
+            'manifest_too_large',
+            'Manifest response exceeded maximum allowed size.',
+          );
+        }
+      }
+      return utf8.decode(bytes);
+    } on HandshakeException catch (e) {
+      throw _UpdateFlowException(
+        'tls_pin_failed',
+        'TLS certificate verification failed: ${e.message}',
+      );
+    } on SocketException catch (e) {
+      throw _UpdateFlowException(
+        'network_error',
+        'Could not reach update server: ${e.message}',
+      );
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Streaming Download & Multi-Layer Verification
+  // ---------------------------------------------------------------------------
+
+  void cancelActiveDownload({String reason = 'cancelled'}) {
+    _downloadCancelled = true;
+    _downloadCancelReason = reason;
+    _activeHttpClient?.close(force: true);
+    _activeHttpClient = null;
+  }
+
+  Future<String?> downloadAndVerifyUpdate(
+    UpdateManifest manifest, {
+    void Function(int received, int total)? onProgress,
+  }) async {
+    if (_isDownloading) return null;
+    _isDownloading = true;
+    _downloadCancelled = false;
+    _downloadCancelReason = null;
+
+    File? partFile;
+    IOSink? sink;
+    HttpClient? client;
+
+    try {
+      final settings = await loadSettings();
+      final server =
+          state.discoveredServer ?? _buildManualFallbackServer(settings);
+      if (server == null) {
+        throw const _UpdateFlowException(
+          'server_not_found',
+          'No LAN update server available for download.',
+        );
+      }
+      if (!LanAddressValidator.isAllowedLanHost(
+        server.host,
+        allowLoopback: _allowLoopbackForTesting,
+      )) {
+        throw const _UpdateFlowException(
+          'disallowed_host',
+          'Download host is not an allowed LAN address.',
+        );
+      }
+
+      if (manifest.apkFileSize <= 0) {
+        throw const _UpdateFlowException(
+          'invalid_file_size',
+          'Invalid APK file size in manifest.',
+        );
+      }
+      if (manifest.apkFilename.isEmpty ||
+          !manifest.apkFilename.endsWith('.apk') ||
+          manifest.apkFilename.contains('/') ||
+          manifest.apkFilename.contains(r'\') ||
+          manifest.apkFilename.contains('..')) {
+        throw const _UpdateFlowException(
+          'invalid_apk_filename',
+          'Unsafe APK filename in manifest.',
+        );
+      }
+      if (!manifest.apkEndpoint.startsWith('/') ||
+          manifest.apkEndpoint.contains('..') ||
+          manifest.apkEndpoint.contains('://') ||
+          manifest.apkEndpoint.contains(r'\')) {
+        throw const _UpdateFlowException(
+          'invalid_apk_endpoint',
+          'Unsafe APK endpoint in manifest.',
+        );
+      }
+
+      final onWifi = _allowLoopbackForTesting || await _nativeBridge.isOnWifi();
+      if (!onWifi) {
+        throw const _UpdateFlowException(
+          'wifi_required',
+          'Wi-Fi connection is required to download updates.',
+        );
+      }
+
+      _activeDownloadWifiFingerprint = await _nativeBridge
+          .getWifiNetworkFingerprint();
+
+      final requiredBytes = manifest.apkFileSize * 2 + _storageHeadroomBytes;
+      final availableBytes = await _nativeBridge.getAvailableStorageBytes();
+      if (availableBytes < requiredBytes) {
+        throw const _UpdateFlowException(
+          'insufficient_storage',
+          'Insufficient free storage to safely download and verify the update.',
+        );
+      }
+
+      final downloadUri = Uri.parse('${server.baseUrl}${manifest.apkEndpoint}');
+      if (!LanAddressValidator.isAllowedLanHost(
+        downloadUri.host,
+        allowLoopback: _allowLoopbackForTesting,
+      )) {
+        throw const _UpdateFlowException(
+          'disallowed_host',
+          'Download URL resolved to a non-LAN host.',
+        );
+      }
+
+      final dir = await _getDownloadDir();
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      partFile = File(p.join(dir.path, '${manifest.apkFilename}.part'));
+      final finalFile = File(p.join(dir.path, manifest.apkFilename));
+      if (await partFile.exists()) {
+        await partFile.delete();
+      }
+
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.downloading,
+          discoveredServer: server,
+          availableManifest: manifest,
+          bytesReceived: 0,
+          totalBytes: manifest.apkFileSize,
+          clearError: true,
+          clearDownloadedApkPath: true,
+        ),
+      );
+
+      client = _createHttpClient(pinnedCertSha256: server.certPinSha256);
+      _activeHttpClient = client;
+
+      final request = await client.getUrl(downloadUri);
+      request.followRedirects = false;
+      final response = await request.close();
+      if (response.statusCode != HttpStatus.ok) {
+        throw _UpdateFlowException(
+          'http_${response.statusCode}',
+          'Server returned HTTP ${response.statusCode} while downloading APK.',
+        );
+      }
+
+      final hasherOutput = _DigestAccumulator();
+      final hasherInput = crypto.sha256.startChunkedConversion(hasherOutput);
+      sink = partFile.openWrite();
+
+      var received = 0;
+      await for (final chunk in response) {
+        if (_downloadCancelled) {
+          throw _UpdateFlowException(
+            _downloadCancelReason ?? 'cancelled',
+            'Download cancelled.',
+            isCancelled: true,
+          );
+        }
+        received += chunk.length;
+        if (received > manifest.apkFileSize) {
+          throw const _UpdateFlowException(
+            'size_overflow',
+            'Downloaded file exceeded declared manifest apkFileSize.',
+          );
+        }
+        sink.add(chunk);
+        hasherInput.add(chunk);
+        onProgress?.call(received, manifest.apkFileSize);
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.downloading,
+            bytesReceived: received,
+            totalBytes: manifest.apkFileSize,
+          ),
+        );
+      }
+
+      hasherInput.close();
+      await sink.flush();
+      await sink.close();
+      sink = null;
+
+      if (_downloadCancelled) {
+        throw _UpdateFlowException(
+          _downloadCancelReason ?? 'cancelled',
+          'Download cancelled.',
+          isCancelled: true,
+        );
+      }
+
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.verifying,
+          bytesReceived: received,
+          totalBytes: manifest.apkFileSize,
+        ),
+      );
+
+      if (received != manifest.apkFileSize) {
+        throw _UpdateFlowException(
+          'size_mismatch',
+          'Downloaded size ($received) does not match manifest (${manifest.apkFileSize}).',
+        );
+      }
+
+      final actualSha256 = hasherOutput.digest?.toString().toLowerCase() ?? '';
+      final expectedSha256 = manifest.sha256.toLowerCase();
+      if (!_constantTimeEquals(actualSha256, expectedSha256)) {
+        throw const _UpdateFlowException(
+          'sha256_mismatch',
+          'Downloaded APK SHA-256 digest does not match signed manifest.',
+        );
+      }
+
+      final apkVerification = await _nativeBridge.verifyDownloadedApk(
+        partFile.path,
+      );
+      if (!apkVerification.valid) {
+        throw _UpdateFlowException(
+          apkVerification.errorCode ?? 'apk_verification_failed',
+          apkVerification.errorMessage ?? 'APK archive verification failed.',
+        );
+      }
+
+      if (apkVerification.packageId != null &&
+          apkVerification.packageId!.isNotEmpty &&
+          apkVerification.packageId != UpdatePublicKey.expectedPackageId) {
+        throw _UpdateFlowException(
+          'wrong_package_id',
+          'APK package ID mismatch: ${apkVerification.packageId}.',
+        );
+      }
+
+      if (apkVerification.versionCode != null &&
+          apkVerification.versionCode != manifest.versionCode) {
+        throw _UpdateFlowException(
+          'version_mismatch',
+          'APK versionCode (${apkVerification.versionCode}) does not match manifest (${manifest.versionCode}).',
+        );
+      }
+
+      final apkCert = normalizeSha256(apkVerification.signingCertSha256);
+      final installedCert = normalizeSha256(
+        apkVerification.installedSigningCertSha256 ??
+            state.installedInfo?.signingCertSha256,
+      );
+      if (apkCert != null &&
+          installedCert != null &&
+          !_constantTimeEquals(apkCert, installedCert)) {
+        throw const _UpdateFlowException(
+          'signing_cert_mismatch',
+          'APK signing certificate does not match the installed app.',
+        );
+      }
+
+      if (await finalFile.exists()) {
+        await finalFile.delete();
+      }
+      await partFile.rename(finalFile.path);
+      partFile = null;
+
+      final canInstall = await _nativeBridge.canRequestPackageInstalls();
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.readyToInstall,
+          downloadedApkPath: finalFile.path,
+          bytesReceived: manifest.apkFileSize,
+          totalBytes: manifest.apkFileSize,
+          needsInstallPermission: !canInstall,
+          clearError: true,
+        ),
+      );
+
+      await _notificationService.showUpdateReadyNotification(
+        isArabic: _isArabic(),
+        versionName: manifest.versionName,
+      );
+      return finalFile.path;
+    } on _UpdateFlowException catch (e) {
+      await _safeCloseSink(sink);
+      await _safeDeleteFile(partFile);
+      _emit(
+        state.copyWith(
+          stage: e.isCancelled ? UpdateStage.cancelled : UpdateStage.error,
+          errorCode: e.code,
+          errorMessage: e.message,
+          clearDownloadedApkPath: true,
+        ),
+      );
+      if (!e.isCancelled) {
+        await _notificationService.showUpdateFailedNotification(
+          isArabic: _isArabic(),
+          reason: e.message,
+        );
+      }
+      return null;
+    } catch (e) {
+      await _safeCloseSink(sink);
+      await _safeDeleteFile(partFile);
+      if (_downloadCancelled) {
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.cancelled,
+            errorCode: _downloadCancelReason ?? 'cancelled',
+            errorMessage: 'Download cancelled.',
+            clearDownloadedApkPath: true,
+          ),
+        );
+      } else {
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            errorCode: 'download_failed',
+            errorMessage: e.toString(),
+            clearDownloadedApkPath: true,
+          ),
+        );
+        await _notificationService.showUpdateFailedNotification(
+          isArabic: _isArabic(),
+          reason: e.toString(),
+        );
+      }
+      return null;
+    } finally {
+      await _safeCloseSink(sink);
+      client?.close(force: true);
+      if (identical(_activeHttpClient, client)) {
+        _activeHttpClient = null;
+      }
+      _activeDownloadWifiFingerprint = null;
+      _isDownloading = false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Pre-Update Backup & Assisted Android Installation
+  // ---------------------------------------------------------------------------
+
+  Future<bool> prepareAndInstallUpdate() async {
+    final apkPath = state.downloadedApkPath;
+    final manifest = state.availableManifest;
+    if (apkPath == null || manifest == null) {
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.error,
+          errorCode: 'no_verified_apk',
+          errorMessage: 'No verified update APK is ready to install.',
+        ),
+      );
+      return false;
+    }
+
+    final apkFile = File(apkPath);
+    if (!await apkFile.exists()) {
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.error,
+          errorCode: 'apk_missing',
+          errorMessage: 'Verified update APK file is no longer present.',
+          clearDownloadedApkPath: true,
+        ),
+      );
+      return false;
+    }
+
+    try {
+      await _createVerifiedPreUpdateBackup(manifest.versionCode);
+    } catch (e) {
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.error,
+          errorCode: 'pre_update_backup_failed',
+          errorMessage: 'Pre-update backup failed: $e',
+        ),
+      );
+      return false;
+    }
+
+    await _db
+        .into(_db.appSettings)
+        .insertOnConflictUpdate(
+          AppSettingsCompanion.insert(
+            key: _settingPendingUpdateVersionCode,
+            value: manifest.versionCode.toString(),
+            updatedAt: Value(DateTime.now()),
+          ),
+        );
+
+    final canInstall = await _nativeBridge.canRequestPackageInstalls();
+    if (!canInstall) {
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.readyToInstall,
+          needsInstallPermission: true,
+          clearError: true,
+        ),
+      );
+      return false;
+    }
+
+    _emit(
+      state.copyWith(
+        stage: UpdateStage.installing,
+        needsInstallPermission: false,
+        clearError: true,
+      ),
+    );
+
+    final launched = await _nativeBridge.installApk(
+      apkPath: apkPath,
+      versionName: manifest.versionName,
+    );
+    if (!launched) {
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.error,
+          errorCode: 'install_launch_failed',
+          errorMessage: 'Could not launch Android package installer.',
+        ),
+      );
+      return false;
+    }
+    return true;
+  }
+
+  Future<File> _createVerifiedPreUpdateBackup(int targetVersionCode) async {
+    final backupKey = await _getOrCreatePreUpdateBackupKey();
+    final encryptedJson = await _backupService.exportToJsonString(
+      password: backupKey,
+    );
+
+    // Verify the encrypted backup can actually be decrypted & validated.
+    await _backupService.validateAndDecodeBackup(
+      encryptedJson,
+      password: backupKey,
+    );
+
+    final dir = await _getPreUpdateBackupDir();
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    final ts = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final targetPath = p.join(
+      dir.path,
+      'pre_update_v${targetVersionCode}_$ts.whatmash.enc',
+    );
+    final tempFile = File('$targetPath.tmp');
+    final finalFile = File(targetPath);
+
+    await tempFile.writeAsString(encryptedJson, flush: true);
+    if (await finalFile.exists()) {
+      await finalFile.delete();
+    }
+    await tempFile.rename(finalFile.path);
+
+    // Keep only the newest pre-update backups; never touch active SQLite DB.
+    final files =
+        dir
+            .listSync()
+            .whereType<File>()
+            .where(
+              (f) =>
+                  p.basename(f.path).startsWith('pre_update_') &&
+                  f.path.endsWith('.whatmash.enc'),
+            )
+            .toList()
+          ..sort((a, b) => b.path.compareTo(a.path));
+
+    for (var i = _maxPreUpdateBackupsToKeep; i < files.length; i++) {
+      await _safeDeleteFile(files[i]);
+    }
+    return finalFile;
+  }
+
+  Future<String> _getOrCreatePreUpdateBackupKey() async {
+    final prefs = await _ensurePrefs();
+    final existing = prefs.getString(_prefPreUpdateBackupKey);
+    if (existing != null && existing.length >= 16) {
+      return existing;
+    }
+    final rng = Random.secure();
+    final keyBytes = List<int>.generate(32, (_) => rng.nextInt(256));
+    final generated = base64UrlEncode(keyBytes);
+    await prefs.setString(_prefPreUpdateBackupKey, generated);
+    return generated;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Native Event Handling & Post-Update Integrity Verification
+  // ---------------------------------------------------------------------------
+
+  Future<void> handleUpdateEvent(Map<dynamic, dynamic> event) async {
+    final type = event['type']?.toString();
+    switch (type) {
+      case 'wifi_changed':
+        final connected = event['connected'] == true;
+        final fingerprint = event['fingerprint']?.toString().trim();
+        final networkChanged =
+            _activeDownloadWifiFingerprint != null &&
+            fingerprint != null &&
+            fingerprint.isNotEmpty &&
+            fingerprint != _activeDownloadWifiFingerprint;
+        if (_isDownloading && (!connected || networkChanged)) {
+          cancelActiveDownload(reason: 'wifi_changed');
+        }
+        _lastWifiFingerprint = fingerprint ?? _lastWifiFingerprint;
+        _emit(state.copyWith(isOnWifi: connected));
+        break;
+
+      case 'install_success':
+        final existingApk = state.downloadedApkPath;
+        if (existingApk != null && existingApk.isNotEmpty) {
+          await _safeDeleteFile(File(existingApk));
+        }
+        final now = DateTime.now().toUtc();
+        final settings = state.settings.copyWith(lastInstalledAt: now);
+        await saveSettings(settings);
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.installed,
+            settings: settings,
+            lastInstalledAt: now,
+            clearDownloadedApkPath: true,
+            clearAvailableManifest: true,
+            clearError: true,
+          ),
+        );
+        await verifyPostUpdateDatabaseIntegrity();
+        break;
+
+      case 'install_cancelled':
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.cancelled,
+            errorCode: 'install_cancelled',
+            errorMessage:
+                event['message']?.toString() ?? 'Installation cancelled.',
+          ),
+        );
+        break;
+
+      case 'install_failed':
+        final message = event['message']?.toString() ?? 'Installation failed.';
+        final status = event['status']?.toString() ?? 'install_failed';
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            errorCode: status,
+            errorMessage: message,
+          ),
+        );
+        await _notificationService.showUpdateFailedNotification(
+          isArabic: _isArabic(),
+          reason: message,
+        );
+        break;
+    }
+  }
+
+  /// Verifies SQLite integrity, foreign key consistency, and schema migration
+  /// state after an update without ever overwriting or deleting the active DB.
+  Future<bool> verifyPostUpdateDatabaseIntegrity() async {
+    try {
+      final integrityRows = await _db
+          .customSelect('PRAGMA integrity_check')
+          .get();
+      final integrityOk =
+          integrityRows.isNotEmpty &&
+          integrityRows.first.data.values.first?.toString().toLowerCase() ==
+              'ok';
+
+      final fkRows = await _db.customSelect('PRAGMA foreign_key_check').get();
+      final fkOk = fkRows.isEmpty;
+
+      final migrationRow = await (_db.select(
+        _db.databaseMigrations,
+      )..where((m) => m.version.equals(_db.schemaVersion))).getSingleOrNull();
+      final migrationOk = migrationRow != null;
+
+      final isHealthy = integrityOk && fkOk && migrationOk;
+
+      if (isHealthy) {
+        final pending =
+            await (_db.select(
+                  _db.appSettings,
+                )..where((s) => s.key.equals(_settingPendingUpdateVersionCode)))
+                .getSingleOrNull();
+        if (pending != null) {
+          await (_db.delete(
+            _db.appSettings,
+          )..where((s) => s.key.equals(_settingPendingUpdateVersionCode))).go();
+          final now = DateTime.now().toUtc();
+          final currentSettings = await loadSettings();
+          final updated = currentSettings.copyWith(lastInstalledAt: now);
+          await saveSettings(updated);
+          _emit(
+            state.copyWith(
+              stage: UpdateStage.installed,
+              lastInstalledAt: now,
+              clearError: true,
+            ),
+          );
+        }
+      } else {
+        _emit(
+          state.copyWith(
+            stage: UpdateStage.error,
+            errorCode: 'db_integrity_failed',
+            errorMessage:
+                'Post-update database integrity verification detected an issue.',
+          ),
+        );
+      }
+      return isHealthy;
+    } catch (e) {
+      _emit(
+        state.copyWith(
+          stage: UpdateStage.error,
+          errorCode: 'db_integrity_error',
+          errorMessage: e.toString(),
+        ),
+      );
+      return false;
+    }
+  }
+
+  /// Current known Wi-Fi fingerprint from last refresh/event.
+  String? get lastWifiFingerprint => _lastWifiFingerprint;
+
+  // ---------------------------------------------------------------------------
+  // Paths & Cleanup Helpers
+  // ---------------------------------------------------------------------------
+
+  Future<Directory> _getDownloadDir() async {
+    if (_downloadDirOverride != null) return _downloadDirOverride;
+    final supportDir = await getApplicationSupportDirectory();
+    return Directory(p.join(supportDir.path, 'lan_updates'));
+  }
+
+  Future<Directory> _getPreUpdateBackupDir() async {
+    if (_preUpdateBackupDirOverride != null) {
+      return _preUpdateBackupDirOverride;
+    }
+    final supportDir = await getApplicationSupportDirectory();
+    return Directory(p.join(supportDir.path, 'pre_update_backups'));
+  }
+
+  Future<void> _safeCloseSink(IOSink? sink) async {
+    if (sink == null) return;
+    try {
+      await sink.close();
+    } catch (_) {
+      // Ignore close failures during cleanup.
+    }
+  }
+
+  Future<void> _safeDeleteFile(File? file) async {
+    if (file == null) return;
+    try {
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {
+      // Ignore cleanup failures.
+    }
+  }
+}
+
+class _DigestAccumulator implements Sink<crypto.Digest> {
+  crypto.Digest? digest;
+
+  @override
+  void add(crypto.Digest data) {
+    digest = data;
+  }
+
+  @override
+  void close() {}
+}

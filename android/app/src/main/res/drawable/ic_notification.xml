@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Pure white monochrome wallet/ledger icon for Android status bar -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M6.5,3.5 H16 A1.5,1.5 0 0,1 17.5,5 V6 H5 V5 A1.5,1.5 0 0,1 6.5,3.5 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M4.5,7 H17.5 A2.5,2.5 0 0,1 20,9.5 V10 H15.5 A3,3 0 0,0 15.5,16 H20 V16.5 A2.5,2.5 0 0,1 17.5,19 H4.5 A2.5,2.5 0 0,1 2,16.5 V9.5 A2.5,2.5 0 0,1 4.5,7 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M15.5,11.2 H21 A1,1 0 0,1 22,12.2 V13.8 A1,1 0 0,1 21,14.8 H15.5 A1.8,1.8 0 0,1 15.5,11.2 Z" />
+</vector>

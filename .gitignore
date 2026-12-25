@@ -1,0 +1,88 @@
+# Miscellaneous
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+.atom/
+.build/
+.buildlog/
+.history
+.svn/
+.swiftpm/
+migrate_working_dir/
+
+# IntelliJ related
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# The .vscode folder contains launch configuration and tasks you configure in
+# VS Code which you may wish to be included in version control, so this line
+# is commented out by default.
+#.vscode/
+
+# Flutter/Dart/Pub related
+**/doc/api/
+**/ios/Flutter/.last_build_id
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.pub-cache/
+.pub/
+/build/
+/coverage/
+
+# Symbolication related
+app.*.symbols
+
+# Obfuscation related
+app.*.map.json
+
+# Android Studio will place build artifacts here
+/android/app/debug
+/android/app/profile
+/android/app/release
+
+# Environment & local configuration (NEVER commit secrets)
+.env
+.env.*
+!.env.example
+
+# Local databases, WAL/SHM files & backups (NEVER commit personal financial data)
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.bak
+*.zip
+*.whatmash
+
+# Real bank statement exports (keep ONLY sanitized golden test fixtures)
+*.xlsx
+*.xls
+*.csv
+!test/fixtures/ziraat_sanitized/
+!test/fixtures/ziraat_sanitized/*.xlsx
+
+# Release signing secrets, certificates & built APKs (NEVER commit)
+android/key.properties
+android/keystore/
+*.jks
+*.keystore
+*.pem
+*.key
+*.p12
+*.apk
+
+# LAN update server keys & published artifacts (NEVER commit)
+scripts/lan-update-server/keys/
+dist/lan-updates/
+
+# Local pairing/diagnostic bundles & logs
+*diagnostic-bundle*
+*.diag.json
+*.pairing.json
+*.log
