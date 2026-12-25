@@ -49,7 +49,12 @@ class PdfStatementParser extends AbstractStatementParser {
   }
 
   static const int maxPdfFileBytes = 25 * 1024 * 1024;
-  static const int maxDecompressedStreamBytes = 20 * 1024 * 1024;
+  static const int maxDecompressedStreamBytes = 5 * 1024 * 1024;
+  static const int maxTotalDecompressedBytes = 20 * 1024 * 1024;
+  static const int maxStreamCount = 500;
+  static const int maxExtractedLines = 50000;
+  static const int maxTextFragments = 100000;
+  static const int _streamChunkBytes = 4096;
 
   @override
   ParsedStatementResult parse({
@@ -81,7 +86,8 @@ class PdfStatementParser extends AbstractStatementParser {
       );
     }
 
-    final lines = _extractLinesFromPdf(bytes);
+    final extraction = _extractLinesFromPdf(bytes);
+    final lines = extraction.lines;
     final combinedText = lines.join('\n');
     final alnumCount = RegExp(
       r'[\p{L}\p{N}]',
@@ -89,6 +95,17 @@ class PdfStatementParser extends AbstractStatementParser {
     ).allMatches(combinedText).length;
 
     if (lines.isEmpty || alnumCount < 15) {
+      if (extraction.warnings.isNotEmpty) {
+        return ParsedStatementResult(
+          parserName: parserName,
+          fileFormat: 'pdf_text',
+          confidence: 0.0,
+          detectedBankName: bankNameHint,
+          sections: const [],
+          warnings: extraction.warnings.toList(),
+          requiresManualMapping: false,
+        );
+      }
       return ParsedStatementResult(
         parserName: parserName,
         fileFormat: 'pdf_scanned',
@@ -106,7 +123,7 @@ class PdfStatementParser extends AbstractStatementParser {
     final blocks = _splitIntoAccountBlocks(lines);
 
     final sections = <ParsedStatementSection>[];
-    final warnings = <String>{};
+    final warnings = <String>{...extraction.warnings};
     var totalUncertain = 0;
     var totalRows = 0;
 
@@ -155,12 +172,17 @@ class PdfStatementParser extends AbstractStatementParser {
     );
   }
 
-  List<String> _extractLinesFromPdf(Uint8List bytes) {
+  _PdfExtractionResult _extractLinesFromPdf(Uint8List bytes) {
     final allLines = <String>[];
+    final warnings = <String>{};
     final streamToken = 'stream'.codeUnits;
     final endStreamToken = 'endstream'.codeUnits;
 
     var pos = 0;
+    var streamCount = 0;
+    var totalDecompressedBytes = 0;
+    var remainingFragments = maxTextFragments;
+
     while (pos < bytes.length) {
       final streamIdx = _findBytes(bytes, streamToken, pos);
       if (streamIdx < 0) break;
@@ -198,6 +220,12 @@ class PdfStatementParser extends AbstractStatementParser {
         dataEnd--;
       }
 
+      streamCount++;
+      if (streamCount > maxStreamCount) {
+        warnings.add('pdf_stream_limit_exceeded');
+        break;
+      }
+
       // Inspect preceding object dictionary for filter & subtype.
       final dictStart = streamIdx > 2048 ? streamIdx - 2048 : 0;
       final dictText = String.fromCharCodes(
@@ -221,39 +249,88 @@ class PdfStatementParser extends AbstractStatementParser {
 
       if (isImage || hasOtherFilter || dataEnd <= dataStart) continue;
 
+      final remainingBudget =
+          maxTotalDecompressedBytes - totalDecompressedBytes;
+      if (remainingBudget <= 0) {
+        warnings.add('pdf_decompression_limit_exceeded');
+        break;
+      }
+      final streamBudget = remainingBudget < maxDecompressedStreamBytes
+          ? remainingBudget
+          : maxDecompressedStreamBytes;
+
       final rawStream = Uint8List.sublistView(bytes, dataStart, dataEnd);
       Uint8List decoded;
       if (isFlate) {
-        final decompressed = _tryFlateDecode(rawStream);
-        if (decompressed == null) continue;
-        decoded = decompressed;
+        try {
+          final decompressed = _tryFlateDecode(rawStream, streamBudget);
+          if (decompressed == null) continue;
+          decoded = decompressed;
+        } on _PdfDecompressionLimitExceeded {
+          warnings.add('pdf_decompression_limit_exceeded');
+          break;
+        }
       } else {
+        if (rawStream.length > streamBudget) {
+          warnings.add('pdf_decompression_limit_exceeded');
+          break;
+        }
         decoded = rawStream;
       }
+
+      totalDecompressedBytes += decoded.length;
 
       final content = _bytesToLatin1(decoded);
       if (content.contains('Tj') ||
           content.contains('TJ') ||
           content.contains('BT')) {
-        final streamLines = _parseContentStreamText(content);
-        allLines.addAll(streamLines);
+        final streamResult = _parseContentStreamText(
+          content,
+          maxFragments: remainingFragments,
+        );
+        remainingFragments -= streamResult.fragmentCount;
+        if (allLines.length + streamResult.lines.length > maxExtractedLines) {
+          final remainingLines = maxExtractedLines - allLines.length;
+          if (remainingLines > 0) {
+            allLines.addAll(streamResult.lines.take(remainingLines));
+          }
+          warnings.add('pdf_line_limit_exceeded');
+          break;
+        }
+        allLines.addAll(streamResult.lines);
+        if (streamResult.hitFragmentLimit || remainingFragments <= 0) {
+          warnings.add('pdf_line_limit_exceeded');
+          break;
+        }
       }
     }
 
-    return allLines;
+    return _PdfExtractionResult(lines: allLines, warnings: warnings);
   }
 
-  Uint8List? _tryFlateDecode(Uint8List data) {
-    if (data.length > maxDecompressedStreamBytes) return null;
+  Uint8List? _tryFlateDecode(Uint8List data, int maxOutputBytes) {
+    Uint8List run(ZLibCodec codec) {
+      final sink = _PdfBoundedBytesSink(maxOutputBytes);
+      final converter = codec.decoder.startChunkedConversion(sink);
+      for (var offset = 0; offset < data.length; offset += _streamChunkBytes) {
+        final end = offset + _streamChunkBytes < data.length
+            ? offset + _streamChunkBytes
+            : data.length;
+        converter.add(Uint8List.sublistView(data, offset, end));
+      }
+      converter.close();
+      return sink.toBytes();
+    }
+
     try {
-      final decoded = zlib.decode(data);
-      if (decoded.length > maxDecompressedStreamBytes) return null;
-      return Uint8List.fromList(decoded);
+      return run(zlib);
+    } on _PdfDecompressionLimitExceeded {
+      rethrow;
     } catch (_) {
       try {
-        final decoded = ZLibCodec(raw: true).decode(data);
-        if (decoded.length > maxDecompressedStreamBytes) return null;
-        return Uint8List.fromList(decoded);
+        return run(ZLibCodec(raw: true));
+      } on _PdfDecompressionLimitExceeded {
+        rethrow;
       } catch (_) {
         return null;
       }
@@ -285,8 +362,12 @@ class PdfStatementParser extends AbstractStatementParser {
 
   /// Parses PDF text operators (`BT..ET`, `Tm`, `Td`, `TD`, `TL`, `T*`, `Tj`,
   /// `TJ`, `'`, `"`) and groups fragments into reading-order lines by Y coord.
-  List<String> _parseContentStreamText(String stream) {
+  _ContentStreamResult _parseContentStreamText(
+    String stream, {
+    required int maxFragments,
+  }) {
     final fragments = <_TextFragment>[];
+    var hitFragmentLimit = false;
     var x = 0.0;
     var y = 0.0;
     var leading = 12.0;
@@ -297,14 +378,18 @@ class PdfStatementParser extends AbstractStatementParser {
     List<_ArrayItem>? pendingArray;
 
     void emit(String text, {double xOffset = 0.0}) {
-      if (text.isEmpty) return;
+      if (text.isEmpty || hitFragmentLimit) return;
+      if (fragments.length >= maxFragments) {
+        hitFragmentLimit = true;
+        return;
+      }
       fragments.add(_TextFragment(x: x + xOffset, y: y, text: text));
     }
 
     var i = 0;
     final len = stream.length;
 
-    while (i < len) {
+    while (i < len && !hitFragmentLimit) {
       final ch = stream.codeUnitAt(i);
 
       // Skip whitespace.
@@ -486,7 +571,13 @@ class PdfStatementParser extends AbstractStatementParser {
       numStack.clear();
     }
 
-    if (fragments.isEmpty) return const [];
+    if (fragments.isEmpty) {
+      return _ContentStreamResult(
+        lines: const [],
+        fragmentCount: 0,
+        hitFragmentLimit: hitFragmentLimit,
+      );
+    }
 
     // Group fragments into lines by Y coordinate (tolerance ±2.5 pt).
     fragments.sort((a, b) {
@@ -539,7 +630,11 @@ class PdfStatementParser extends AbstractStatementParser {
       }
     }
 
-    return result;
+    return _ContentStreamResult(
+      lines: result,
+      fragmentCount: fragments.length,
+      hitFragmentLimit: hitFragmentLimit,
+    );
   }
 
   bool _isDelimiter(int code) {
@@ -1010,4 +1105,52 @@ class _PdfTxCandidate {
   final String? amountRaw;
   final String? balanceRaw;
   final String rawLine;
+}
+
+class _PdfExtractionResult {
+  const _PdfExtractionResult({required this.lines, required this.warnings});
+
+  final List<String> lines;
+  final Set<String> warnings;
+}
+
+class _ContentStreamResult {
+  const _ContentStreamResult({
+    required this.lines,
+    required this.fragmentCount,
+    required this.hitFragmentLimit,
+  });
+
+  final List<String> lines;
+  final int fragmentCount;
+  final bool hitFragmentLimit;
+}
+
+class _PdfDecompressionLimitExceeded implements Exception {
+  const _PdfDecompressionLimitExceeded();
+}
+
+/// Chunked output sink that aborts PDF stream decompression immediately once
+/// output exceeds [maxBytes].
+class _PdfBoundedBytesSink implements Sink<List<int>> {
+  _PdfBoundedBytesSink(this.maxBytes);
+
+  final int maxBytes;
+  final BytesBuilder _builder = BytesBuilder(copy: false);
+  int _totalBytes = 0;
+
+  @override
+  void add(List<int> data) {
+    if (data.isEmpty) return;
+    if (data.length > maxBytes - _totalBytes) {
+      throw const _PdfDecompressionLimitExceeded();
+    }
+    _totalBytes += data.length;
+    _builder.add(data);
+  }
+
+  @override
+  void close() {}
+
+  Uint8List toBytes() => _builder.takeBytes();
 }

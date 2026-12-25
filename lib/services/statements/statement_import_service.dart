@@ -243,6 +243,9 @@ class StatementImportService {
     return batchId;
   }
 
+  /// Maximum permitted raw statement file size (20 MB) before parsing.
+  static const int maxStatementFileBytes = 20 * 1024 * 1024;
+
   /// Parses and stages raw statement bytes into isolated staging tables.
   ///
   /// Creates ONE `StatementImportFiles` row per [ParsedStatementSection] so
@@ -256,6 +259,13 @@ class StatementImportService {
     int? accountId,
     ColumnMappingConfig? columnMapping,
   }) async {
+    if (bytes.length > maxStatementFileBytes) {
+      throw const ValidationException(
+        'Statement file exceeds the 20 MB maximum allowed size.',
+        code: 'statement_file_too_large',
+      );
+    }
+
     final batch = await _getBatchOrThrow(batchId);
     if (batch.status == 'committed') {
       throw const ValidationException(
@@ -973,28 +983,41 @@ class StatementImportService {
   }) async {
     final row = await _getRowOrThrow(rowId);
     final file = await _getFileOrThrow(row.fileId);
+    final batch = await _getBatchOrThrow(file.batchId);
+    if (batch.status == 'committed' ||
+        batch.status == 'cancelled' ||
+        batch.status == 'rolled_back') {
+      throw ValidationException(
+        'Cannot update row classification for a ${batch.status} import batch.',
+        code: 'batch_not_editable',
+      );
+    }
 
-    await (_db.update(
-      _db.statementImportRows,
-    )..where((r) => r.id.equals(rowId))).write(
-      StatementImportRowsCompanion(
-        userClassification: Value(classification.wireValue),
-        categoryId: categoryId != null
-            ? Value(categoryId)
-            : const Value.absent(),
-      ),
-    );
+    await _db.transaction(() async {
+      await (_db.update(
+        _db.statementImportRows,
+      )..where((r) => r.id.equals(rowId))).write(
+        StatementImportRowsCompanion(
+          userClassification: Value(classification.wireValue),
+          categoryId: categoryId != null
+              ? Value(categoryId)
+              : const Value.absent(),
+        ),
+      );
 
-    await _logAudit(
-      batchId: file.batchId,
-      fileId: file.id,
-      rowId: rowId,
-      eventType: 'row_classification_updated',
-      details: {
-        'classification': classification.wireValue,
-        'categoryId': categoryId,
-      },
-    );
+      await _logAudit(
+        batchId: file.batchId,
+        fileId: file.id,
+        rowId: rowId,
+        eventType: 'row_classification_updated',
+        details: {
+          'classification': classification.wireValue,
+          'categoryId': categoryId,
+        },
+      );
+    });
+
+    await reanalyzeBatch(file.batchId);
   }
 
   Future<void> updateRowDuplicateDecision({
@@ -1622,80 +1645,174 @@ class StatementImportService {
         );
 
         // Matched transfer pair -> EXACTLY ONE Transfers record!
-        if (row.transferMatchStatus == 'matched_pair' &&
+        // Always honor current effectiveClass over stale transferMatchStatus.
+        if (effectiveClass == StatementClassification.internalTransfer &&
+            row.transferMatchStatus == 'matched_pair' &&
             row.matchedCounterpartRowId != null) {
-          final partner = rowById[row.matchedCounterpartRowId!];
-          if (partner != null &&
-              partner.approvalStatus != 'excluded' &&
-              !partner.isReversalOrCancelled &&
-              !processedRowIds.contains(partner.id)) {
-            final partnerFile = fileById[partner.fileId]!;
-            final partnerAccountId = partnerFile.selectedAccountId!;
-            final partnerCurrency = CurrencyCode.fromCode(
-              partnerFile.selectedCurrency!,
-            );
+          final partnerId = row.matchedCounterpartRowId!;
+          final partner = rowById[partnerId];
+          String? skipReason;
 
-            final sourceAccountId = isDebit ? accountId : partnerAccountId;
-            final destAccountId = isDebit ? partnerAccountId : accountId;
-            final sourceCurrency = isDebit ? currency : partnerCurrency;
-            final destCurrency = isDebit ? partnerCurrency : currency;
-            final transferDate = isDebit
-                ? row.transactionDate!
-                : (partner.transactionDate ?? row.transactionDate!);
-            final transferDesc = row.rawDescription.isNotEmpty
-                ? row.rawDescription
-                : partner.rawDescription;
-            final transferRef = row.referenceId ?? partner.referenceId;
-
-            if (sourceAccountId != destAccountId &&
-                sourceCurrency == destCurrency) {
-              final transferId = await _db
-                  .into(_db.transfers)
-                  .insert(
-                    TransfersCompanion.insert(
-                      sourceAccountId: sourceAccountId,
-                      destinationAccountId: destAccountId,
-                      sourceAmountMinor: amountMinor,
-                      sourceCurrency: sourceCurrency.code,
-                      destinationAmountMinor: amountMinor,
-                      destinationCurrency: destCurrency.code,
-                      description: Value(transferDesc),
-                      date: transferDate,
-                      notes: Value('statement_import batch#$batchId'),
-                      reference: Value(transferRef),
-                      createdAt: Value(now),
-                      updatedAt: Value(now),
-                    ),
-                  );
-
-              await (_db.update(
-                _db.statementImportRows,
-              )..where((r) => r.id.equals(row.id))).write(
-                StatementImportRowsCompanion(
-                  committedTransferId: Value(transferId),
-                ),
+          if (partner == null) {
+            skipReason = 'partner_missing';
+          } else if (partner.approvalStatus != 'approved') {
+            skipReason = partner.approvalStatus == 'excluded'
+                ? 'partner_excluded'
+                : 'partner_not_approved';
+          } else if (partner.isReversalOrCancelled) {
+            skipReason = 'partner_reversal_or_cancelled';
+          } else if (partner.duplicateDecision ==
+                  'exclude_verified_duplicate' ||
+              partner.duplicateDecision == 'keep_existing') {
+            skipReason = 'partner_excluded';
+          } else if (partner.duplicateStatus != 'none' &&
+              partner.duplicateDecision != 'import_separate') {
+            skipReason = 'partner_unresolved_duplicate';
+          } else if (StatementClassification.fromWire(
+                partner.userClassification ?? partner.suggestedClassification,
+              ) !=
+              StatementClassification.internalTransfer) {
+            skipReason = 'stale_classification';
+          } else if (partner.transferMatchStatus != 'matched_pair' ||
+              partner.matchedCounterpartRowId != row.id) {
+            skipReason = 'non_mutual_match';
+          } else if (processedRowIds.contains(partner.id)) {
+            skipReason = 'partner_already_processed';
+          } else {
+            final partnerFile = fileById[partner.fileId];
+            if (partnerFile == null ||
+                partnerFile.selectedAccountId == null ||
+                partnerFile.selectedBankId == null ||
+                partnerFile.selectedCurrency == null ||
+                file.selectedAccountId == null ||
+                file.selectedBankId == null ||
+                file.selectedCurrency == null) {
+              skipReason = 'partner_missing';
+            } else if (file.accountIdentityStatus == 'conflict' ||
+                file.status == 'blocked_conflict' ||
+                partnerFile.accountIdentityStatus == 'conflict' ||
+                partnerFile.status == 'blocked_conflict') {
+              skipReason = 'account_conflict';
+            } else {
+              final partnerAccountId = partnerFile.selectedAccountId!;
+              final partnerCurrency = CurrencyCode.fromCode(
+                partnerFile.selectedCurrency!,
               );
-              await (_db.update(
-                _db.statementImportRows,
-              )..where((r) => r.id.equals(partner.id))).write(
-                StatementImportRowsCompanion(
-                  committedTransferId: Value(transferId),
-                ),
-              );
+              final partnerCredit = partner.creditMinor ?? 0;
+              final partnerDebit = partner.debitMinor ?? 0;
+              final partnerIsCredit = partnerCredit > 0 && partnerDebit == 0;
+              final partnerIsDebit = partnerDebit > 0 && partnerCredit == 0;
+              final partnerAmountMinor = partnerIsCredit
+                  ? partnerCredit
+                  : (partnerIsDebit ? partnerDebit : 0);
 
-              processedRowIds.add(row.id);
-              processedRowIds.add(partner.id);
-              committedTransfers++;
-              continue;
+              if (accountId == partnerAccountId) {
+                skipReason = 'same_account';
+              } else if (currency != partnerCurrency) {
+                skipReason = 'currency_mismatch';
+              } else if (partner.transactionDate == null) {
+                skipReason = 'date_mismatch';
+              } else if (!((isDebit && partnerIsCredit) ||
+                      (isCredit && partnerIsDebit)) ||
+                  amountMinor <= 0 ||
+                  partnerAmountMinor != amountMinor) {
+                skipReason = 'amount_or_direction_mismatch';
+              } else {
+                final d1 = DateTime(
+                  row.transactionDate!.year,
+                  row.transactionDate!.month,
+                  row.transactionDate!.day,
+                );
+                final d2 = DateTime(
+                  partner.transactionDate!.year,
+                  partner.transactionDate!.month,
+                  partner.transactionDate!.day,
+                );
+                if (d1.difference(d2).inDays.abs() > 2) {
+                  skipReason = 'date_mismatch';
+                }
+              }
+
+              if (skipReason == null) {
+                final sourceAccountId = isDebit ? accountId : partnerAccountId;
+                final destAccountId = isDebit ? partnerAccountId : accountId;
+                final sourceCurrency = isDebit ? currency : partnerCurrency;
+                final destCurrency = isDebit ? partnerCurrency : currency;
+                final transferDate = isDebit
+                    ? row.transactionDate!
+                    : partner.transactionDate!;
+                final transferDesc = row.rawDescription.isNotEmpty
+                    ? row.rawDescription
+                    : partner.rawDescription;
+                final transferRef = row.referenceId ?? partner.referenceId;
+
+                final transferId = await _db
+                    .into(_db.transfers)
+                    .insert(
+                      TransfersCompanion.insert(
+                        sourceAccountId: sourceAccountId,
+                        destinationAccountId: destAccountId,
+                        sourceAmountMinor: amountMinor,
+                        sourceCurrency: sourceCurrency.code,
+                        destinationAmountMinor: amountMinor,
+                        destinationCurrency: destCurrency.code,
+                        description: Value(transferDesc),
+                        date: transferDate,
+                        notes: Value('statement_import batch#$batchId'),
+                        reference: Value(transferRef),
+                        createdAt: Value(now),
+                        updatedAt: Value(now),
+                      ),
+                    );
+
+                await (_db.update(
+                  _db.statementImportRows,
+                )..where((r) => r.id.equals(row.id))).write(
+                  StatementImportRowsCompanion(
+                    committedTransferId: Value(transferId),
+                  ),
+                );
+                await (_db.update(
+                  _db.statementImportRows,
+                )..where((r) => r.id.equals(partner.id))).write(
+                  StatementImportRowsCompanion(
+                    committedTransferId: Value(transferId),
+                  ),
+                );
+
+                processedRowIds.add(row.id);
+                processedRowIds.add(partner.id);
+                committedTransfers++;
+                continue;
+              }
             }
           }
+
+          // Validation failed: never create a Transfers record and never
+          // silently convert to income/expense. Do NOT add partner.id to
+          // processedRowIds so partner is handled independently on its turn.
+          skippedRows++;
+          processedRowIds.add(row.id);
+          await _logAudit(
+            batchId: batchId,
+            fileId: file.id,
+            rowId: row.id,
+            eventType: 'row_skipped_unresolved_transfer_pair',
+            details: {
+              'reason': skipReason,
+              'partnerRowId': partnerId,
+              'description': row.rawDescription,
+            },
+          );
+          continue;
         }
 
         // Unmatched internal transfer candidate:
         // - If user linked a destination account -> insert ONE Transfers record.
         // - Otherwise skip safely (NEVER turn into an ordinary expense/income!).
         if (effectiveClass == StatementClassification.internalTransfer ||
-            row.transferMatchStatus == 'unmatched_candidate') {
+            (row.userClassification == null &&
+                row.transferMatchStatus == 'unmatched_candidate')) {
           final linkedAccountId = row.transferDestinationAccountId;
           if (linkedAccountId != null && linkedAccountId != accountId) {
             final destAccount = await _bankAccountRepo.getAccountById(

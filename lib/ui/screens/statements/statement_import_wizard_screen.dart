@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -115,7 +116,7 @@ class _StatementImportWizardScreenState
     try {
       final result = await FilePicker.platform.pickFiles(
         allowMultiple: true,
-        withData: true,
+        withData: false,
         type: FileType.custom,
         allowedExtensions: const ['csv', 'xlsx', 'xls', 'pdf'],
       );
@@ -124,29 +125,82 @@ class _StatementImportWizardScreenState
         return;
       }
 
-      var batchId = _batchId;
-      batchId ??= await _service.createBatch();
-      _batchId = batchId;
+      const maxBytes = StatementImportService.maxStatementFileBytes;
+      final rejectedErrors = <String>[];
+      var stagedCount = 0;
 
       for (final pf in result.files) {
-        var bytes = pf.bytes;
-        if (bytes == null && pf.path != null) {
-          bytes = await File(pf.path!).readAsBytes();
+        if (pf.size > maxBytes) {
+          rejectedErrors.add(
+            '${pf.name}: file exceeds the 20 MB maximum size limit.',
+          );
+          continue;
         }
-        if (bytes == null) continue;
-        // Stage WITHOUT auto-assigning bank or account.
-        await _service.stageFileBytes(
-          batchId: batchId,
-          fileName: pf.name,
-          bytes: bytes,
-        );
+
+        Uint8List? bytes;
+        final path = pf.path;
+        if (path != null && path.isNotEmpty) {
+          final file = File(path);
+          if (!await file.exists()) {
+            rejectedErrors.add('${pf.name}: file path is unavailable.');
+            continue;
+          }
+          final fileLength = await file.length();
+          if (fileLength > maxBytes) {
+            rejectedErrors.add(
+              '${pf.name}: file exceeds the 20 MB maximum size limit.',
+            );
+            continue;
+          }
+          bytes = await file.readAsBytes();
+        } else if (pf.bytes != null) {
+          if (pf.bytes!.length > maxBytes) {
+            rejectedErrors.add(
+              '${pf.name}: file exceeds the 20 MB maximum size limit.',
+            );
+            continue;
+          }
+          bytes = pf.bytes;
+        } else {
+          rejectedErrors.add('${pf.name}: file data is unavailable.');
+          continue;
+        }
+
+        if (bytes == null) {
+          rejectedErrors.add('${pf.name}: file data is unavailable.');
+          continue;
+        }
+
+        var batchId = _batchId;
+        batchId ??= await _service.createBatch();
+        _batchId = batchId;
+
+        try {
+          // Stage WITHOUT auto-assigning bank or account.
+          await _service.stageFileBytes(
+            batchId: batchId,
+            fileName: pf.name,
+            bytes: bytes,
+          );
+          stagedCount++;
+        } on AppException catch (e) {
+          rejectedErrors.add('${pf.name}: ${e.message}');
+        } finally {
+          // Release reference before loading the next file sequentially.
+          bytes = null;
+        }
       }
 
-      await _refreshBatch();
+      if (stagedCount > 0) {
+        await _refreshBatch();
+      }
       if (!mounted) return;
       setState(() {
         _busy = false;
-        if ((_detail?.files ?? const []).isNotEmpty) {
+        if (rejectedErrors.isNotEmpty) {
+          _errorText = rejectedErrors.join('\n');
+        }
+        if (stagedCount > 0 && (_detail?.files ?? const []).isNotEmpty) {
           _stage = 1;
         }
       });

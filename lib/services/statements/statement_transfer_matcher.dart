@@ -50,6 +50,7 @@ class StatementTransferMatcher {
     for (final ctx in contexts) {
       if (ctx.row.isReversalOrCancelled || ctx.row.isUncertain) continue;
       if (ctx.row.transactionDate == null) continue;
+      if (_isExcludedByUserClassification(ctx.row)) continue;
       final effectiveClass = StatementClassification.fromWire(
         ctx.row.userClassification ?? ctx.row.suggestedClassification,
       );
@@ -201,6 +202,7 @@ class StatementTransferMatcher {
       if (usedDebitIds.contains(row.id) || usedCreditIds.contains(row.id)) {
         continue;
       }
+      if (_isExcludedByUserClassification(row)) continue;
 
       final effectiveClass = StatementClassification.fromWire(
         row.userClassification ?? row.suggestedClassification,
@@ -218,7 +220,16 @@ class StatementTransferMatcher {
     );
   }
 
+  /// Returns true when the user explicitly reclassified [row] to anything
+  /// other than [StatementClassification.internalTransfer].
+  bool _isExcludedByUserClassification(StatementImportRow row) {
+    if (row.userClassification == null) return false;
+    final userClass = StatementClassification.fromWire(row.userClassification);
+    return userClass != StatementClassification.internalTransfer;
+  }
+
   bool _looksLikeInternalTransfer(StatementImportRow row) {
+    if (_isExcludedByUserClassification(row)) return false;
     final effectiveClass = StatementClassification.fromWire(
       row.userClassification ?? row.suggestedClassification,
     );
